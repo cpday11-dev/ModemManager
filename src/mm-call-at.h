@@ -58,4 +58,7 @@ MMBaseCall *mm_call_at_new (MMBaseModem     *modem,
                             gboolean         supports_dialing_to_ringing,
                             gboolean         supports_ringing_to_active);
 
+void        mm_call_at_set_modem (MMCallAt    *self,
+                                  MMBaseModem *modem);
+
 #endif /* MM_CALL_AT_H */

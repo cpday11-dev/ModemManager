@@ -434,6 +434,15 @@ mm_call_at_new (MMBaseModem     *modem,
     return call;
 }
 
+void
+mm_call_at_set_modem (MMCallAt    *self,
+                      MMBaseModem *modem)
+{
+    g_clear_object (&self->priv->modem);
+    if (modem)
+        self->priv->modem = g_object_ref (modem);
+}
+
 static void
 mm_call_at_init (MMCallAt *self)
 {

@@ -55,6 +55,7 @@ plugins_incs = [
 
 plugins_deps = [
   daemon_enums_types_dep,
+  gio_unix_dep,
   libmm_glib_dep,
 ]
 
@@ -779,6 +780,22 @@ if plugins_options['mtk']
     'plugin': true,
     'module': {'sources': sources, 'include_directories': incs, 'c_args': '-DMM_MODULE_NAME="mtk"'},
   }}
+endif
+
+# plugin: mtk-ccci
+if plugins_options['mtk-ccci']
+  sources = files(
+    'mtk-ccci/mm-ims-bridge-mtk-ccci.c',
+    'mtk-ccci/mm-modem-helpers-mtk-ccci.c',
+    'mtk-ccci/mm-plugin-mtk-ccci.c',
+  )
+
+  plugins += {'plugin-mtk-ccci': {
+    'plugin': true,
+    'module': {'sources': sources, 'include_directories': plugins_incs + [include_directories('mtk-ccci')], 'c_args': '-DMM_MODULE_NAME="mtk-ccci"'},
+  }}
+
+  plugins_udev_rules += files('mtk-ccci/77-mm-mtk-ccci.rules')
 endif
 
 # plugin: nokia

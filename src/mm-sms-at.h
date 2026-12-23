@@ -57,4 +57,7 @@ MMBaseSms *mm_sms_at_new (MMBaseModem  *modem,
                           gboolean      is_3gpp,
                           MMSmsStorage  default_storage);
 
+void       mm_sms_at_set_modem (MMSmsAt     *self,
+                                MMBaseModem *modem);
+
 #endif /* MM_SMS_AT_H */

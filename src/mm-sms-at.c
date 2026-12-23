@@ -804,6 +804,15 @@ mm_sms_at_new (MMBaseModem  *modem,
     return sms;
 }
 
+void
+mm_sms_at_set_modem (MMSmsAt     *self,
+                     MMBaseModem *modem)
+{
+    g_clear_object (&self->priv->modem);
+    if (modem)
+        self->priv->modem = g_object_ref (modem);
+}
+
 static void
 mm_sms_at_init (MMSmsAt *self)
 {
