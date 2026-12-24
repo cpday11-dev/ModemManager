@@ -33,8 +33,43 @@ typedef struct {
     gchar *set_apn_creds;
     gchar *set_apn_params;
     gchar *initial_apn;
+    gboolean apn_locked;
     GError *error;
 } ApnSetup;
+
+static MMBaseModemAtResponseProcessorResult
+apn_lock_processor (MMBaseModem *self, gpointer user_data, const gchar *command,
+                    const gchar *response, gboolean last_command,
+                    const GError *error, GVariant **result,
+                    GError **result_error)
+{
+    ApnSetup *ctx = user_data;
+
+    if (error) {
+        *result_error = g_error_copy (error);
+        return MM_BASE_MODEM_AT_RESPONSE_PROCESSOR_RESULT_FAILURE;
+    }
+    ctx->apn_locked = TRUE;
+    *result = NULL;
+    return MM_BASE_MODEM_AT_RESPONSE_PROCESSOR_RESULT_CONTINUE;
+}
+
+static MMBaseModemAtResponseProcessorResult
+apn_unlock_processor (MMBaseModem *self, gpointer user_data, const gchar *command,
+                      const gchar *response, gboolean last_command,
+                      const GError *error, GVariant **result,
+                      GError **result_error)
+{
+    ApnSetup *ctx = user_data;
+
+    if (error) {
+        *result_error = g_error_copy (error);
+        return MM_BASE_MODEM_AT_RESPONSE_PROCESSOR_RESULT_FAILURE;
+    }
+    ctx->apn_locked = FALSE;
+    *result = NULL;
+    return MM_BASE_MODEM_AT_RESPONSE_PROCESSOR_RESULT_CONTINUE;
+}
 
 static void
 apn_setup_free (ApnSetup *ctx)
@@ -66,8 +101,14 @@ apn_sequence_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 
     mm_base_modem_at_sequence_finish (modem, res, NULL, &ctx->error);
     if (ctx->error) {
-        mm_base_modem_at_command (modem, "+EAPNLOCK=0", 10, FALSE,
-                                  (GAsyncReadyCallback) apn_unlock_ready, task);
+        if (ctx->apn_locked) {
+            ctx->apn_locked = FALSE;
+            mm_base_modem_at_command (modem, "+EAPNLOCK=0", 10, FALSE,
+                                      (GAsyncReadyCallback) apn_unlock_ready, task);
+            return;
+        }
+        g_task_return_error (task, g_steal_pointer (&ctx->error));
+        g_object_unref (task);
         return;
     }
     g_task_return_boolean (task, TRUE);
@@ -131,14 +172,14 @@ configure_apn (MMBaseModem *modem, const gchar *apn,
      */
     static const MMBaseModemAtCommand commands[] = {
         { "+EGTYPE=4", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
-        { "+EAPNLOCK=1", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
+        { "+EAPNLOCK=1", 10, FALSE, apn_lock_processor },
         { "+EAPNSET", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
         { NULL, 10, FALSE, mm_base_modem_response_processor_no_result_continue },
         { NULL, 10, FALSE, mm_base_modem_response_processor_no_result_continue },
         { "+EAPNSET=\"ims\",1,\"\",\"\"", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
         { "+EAPNSET=\"ims\",2,\"type=ims;protocol=IPV4V6;roaming_protocol=IPV4V6;authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=0;inactive_timer=0\"",
           10, FALSE, mm_base_modem_response_processor_no_result_continue },
-        { "+EAPNLOCK=0", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
+        { "+EAPNLOCK=0", 10, FALSE, apn_unlock_processor },
         { "+ECNCFG=1,,,1,1,1", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
         { NULL, 10, FALSE, mm_base_modem_response_processor_no_result_continue },
         { "+EIAREG=1", 10, FALSE, mm_base_modem_response_processor_no_result_continue },
@@ -171,7 +212,7 @@ configure_apn (MMBaseModem *modem, const gchar *apn,
         ctx->commands[9].command = NULL;
     }
     g_task_set_task_data (task, ctx, (GDestroyNotify) apn_setup_free);
-    mm_base_modem_at_sequence (modem, ctx->commands, NULL, NULL,
+    mm_base_modem_at_sequence (modem, ctx->commands, ctx, NULL,
                                (GAsyncReadyCallback) apn_sequence_ready, task);
 }
 
@@ -208,6 +249,7 @@ typedef struct {
     MMBearerAllowedAuth auth;
     gboolean activated;
     gboolean activate_retried;
+    gboolean reset_retry_needed;
     gboolean have_eif_v4;
     gboolean have_eif_v6;
     gboolean link_lost;
@@ -266,6 +308,17 @@ connect_cleanup_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 }
 
 static void
+connect_cleanup_edretry_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!mm_base_modem_at_command_full_finish (modem, res, &error))
+        mm_obj_dbg (g_task_get_source_object (task),
+                    "PDN retry counter rollback ignored: %s", error->message);
+    connect_cleanup (task);
+}
+
+static void
 connect_cleanup (GTask *task)
 {
     MMBearerMtkCcci *self = g_task_get_source_object (task);
@@ -276,7 +329,15 @@ connect_cleanup (GTask *task)
         connect_command (task, "+EAPNACT=0,0", 30, (GAsyncReadyCallback) connect_cleanup_ready);
         return;
     }
-    self->pending = NULL;
+    if (ctx->reset_retry_needed) {
+        g_autofree gchar *cmd = g_strdup_printf ("+EDRETRY=1,\"%s\"", ctx->apn);
+
+        ctx->reset_retry_needed = FALSE;
+        connect_command (task, cmd, 10, (GAsyncReadyCallback) connect_cleanup_edretry_ready);
+        return;
+    }
+    if (self->pending == task)
+        self->pending = NULL;
     self->have_if_id = FALSE;
     g_task_return_error (task, g_steal_pointer (&ctx->error));
     g_object_unref (task);
@@ -314,6 +375,46 @@ retry_activate (GTask *task)
     ctx->wait_id = 0;
     connect_step (task);
     return G_SOURCE_REMOVE;
+}
+
+static void
+retry_edretry_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    ConnectContext *ctx = g_task_get_task_data (task);
+    GCancellable *cancellable = g_task_get_cancellable (task);
+    g_autoptr(GError) error = NULL;
+
+    if (!mm_base_modem_at_command_full_finish (modem, res, &error))
+        mm_obj_dbg (g_task_get_source_object (task),
+                    "PDN retry counter reset ignored: %s", error->message);
+    if (cancellable && g_cancellable_is_cancelled (cancellable)) {
+        connect_fail (task, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                 "CCCI connect cancelled"));
+        return;
+    }
+    ctx->wait_id = g_timeout_add_seconds (2, (GSourceFunc) retry_activate, task);
+}
+
+static void
+retry_deact_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    ConnectContext *ctx = g_task_get_task_data (task);
+    GCancellable *cancellable = g_task_get_cancellable (task);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *cmd = NULL;
+
+    if (!mm_base_modem_at_command_full_finish (modem, res, &error))
+        mm_obj_dbg (g_task_get_source_object (task),
+                    "PDN pre-retry deactivate ignored: %s", error->message);
+    if (cancellable && g_cancellable_is_cancelled (cancellable)) {
+        connect_fail (task, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                 "CCCI connect cancelled"));
+        return;
+    }
+    /* Clear MOLY per-APN data retry throttle (stock libmtk-ril.so requestResetMdDataRetryCount). */
+    ctx->reset_retry_needed = FALSE;
+    cmd = g_strdup_printf ("+EDRETRY=1,\"%s\"", ctx->apn);
+    connect_command (task, cmd, 10, (GAsyncReadyCallback) retry_edretry_ready);
 }
 
 static gboolean
@@ -357,16 +458,28 @@ connect_command_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 
     response = mm_base_modem_at_command_full_finish (modem, res, &error);
     if (!response) {
+        GCancellable *cancellable = g_task_get_cancellable (task);
+
+        if (cancellable && g_cancellable_is_cancelled (cancellable)) {
+            if (ctx->step == CONNECT_ACTIVATE)
+                ctx->reset_retry_needed = TRUE;
+            g_clear_error (&error);
+            connect_fail (task, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                     "CCCI connect cancelled"));
+            return;
+        }
         if (ctx->step == CONNECT_ACTIVATE && !ctx->have_eif_v4 && !ctx->have_eif_v6) {
-            ctx->activated = FALSE;
+            ctx->reset_retry_needed = TRUE;
             if (!ctx->activate_retried) {
                 ctx->activate_retried = TRUE;
+                ctx->activated = FALSE;
                 ctx->link_lost = FALSE;
                 mm_obj_warn (g_task_get_source_object (task),
-                             "PDN activation failed (%s); retrying once in 2s",
+                             "PDN activation failed (%s); resetting PDN/retry state and retrying once in 2s",
                              error->message);
                 g_clear_error (&error);
-                ctx->wait_id = g_timeout_add_seconds (2, (GSourceFunc) retry_activate, task);
+                connect_command (task, "+EAPNACT=0,0", 30,
+                                 (GAsyncReadyCallback) retry_deact_ready);
                 return;
             }
         }
@@ -528,7 +641,8 @@ connect_step (GTask *task)
     case CONNECT_DONE:
         self->if_id = ctx->eif_id;
         self->have_if_id = TRUE;
-        self->pending = NULL;
+        if (self->pending == task)
+            self->pending = NULL;
         g_task_return_pointer (task,
                                mm_bearer_connect_result_new (ctx->data, ctx->ip_config, ctx->ipv6_config),
                                (GDestroyNotify) mm_bearer_connect_result_unref);
@@ -556,6 +670,12 @@ connect_3gpp (MMBroadbandBearer *bearer, MMBroadbandModem *modem,
     MMBearerIpFamily family = mm_bearer_properties_get_ip_type (config);
     MMBearerAllowedAuth auth = mm_bearer_properties_get_allowed_auth (config);
 
+    if (self->pending) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "CCCI bearer connection already in progress");
+        g_object_unref (task);
+        return;
+    }
     if (!mm_mtk_ccci_valid_apn (apn) || !mm_mtk_ccci_valid_cred (user) ||
         !mm_mtk_ccci_valid_cred (password) || !mtk_ip_family_supported (family)) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
@@ -729,6 +849,7 @@ static void iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface);
 static void iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface);
 static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
 
+static MMIfaceModem3gppInterface *iface_modem_3gpp_parent;
 static MMIfaceModemVoiceInterface *iface_modem_voice_parent;
 
 G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkCcci, mm_broadband_modem_mtk_ccci,
@@ -880,15 +1001,144 @@ set_initial_eps_settings (MMIfaceModem3gpp *self, MMBearerProperties *config,
                    (GAsyncReadyCallback) initial_eps_apn_ready, task);
 }
 
+static gboolean
+register_in_network_finish (MMIfaceModem3gpp  *self,
+                            GAsyncResult      *res,
+                            GError           **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+parent_register_in_network_ready (MMIfaceModem3gpp *self,
+                                  GAsyncResult     *res,
+                                  GTask            *task)
+{
+    GError *error = NULL;
+
+    if (!iface_modem_3gpp_parent->register_in_network_finish (self, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static gboolean
+parse_cops_mode (const gchar *response,
+                 guint       *out_mode)
+{
+    g_autoptr(GRegex) r = NULL;
+    g_autoptr(GMatchInfo) match_info = NULL;
+
+    if (!response)
+        return FALSE;
+
+    r = g_regex_new ("\\+COPS:\\s*(\\d+)", 0, 0, NULL);
+    if (!r || !g_regex_match (r, response, 0, &match_info))
+        return FALSE;
+
+    return mm_get_uint_from_match_info (match_info, 1, out_mode);
+}
+
+static void
+cops_mode_query_ready (MMBaseModem  *modem,
+                       GAsyncResult *res,
+                       GTask        *task)
+{
+    MMIfaceModem3gpp *self = g_task_get_source_object (task);
+    GCancellable *cancellable = g_task_get_cancellable (task);
+    g_autoptr(GError) error = NULL;
+    const gchar *response;
+    guint mode = G_MAXUINT;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (cancellable && g_cancellable_is_cancelled (cancellable)) {
+        g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                 "3GPP registration cancelled");
+        g_object_unref (task);
+        return;
+    }
+    if (response && parse_cops_mode (response, &mode) && mode == 0) {
+        mm_obj_msg (self,
+                    "modem already searching in automatic mode (+COPS: 0); skipping redundant +COPS=0");
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+
+    iface_modem_3gpp_parent->register_in_network (
+        self,
+        NULL,
+        cancellable,
+        (GAsyncReadyCallback) parent_register_in_network_ready,
+        task);
+}
+
+static void
+register_in_network (MMIfaceModem3gpp    *self,
+                     const gchar         *operator_id,
+                     GCancellable        *cancellable,
+                     GAsyncReadyCallback  callback,
+                     gpointer             user_data)
+{
+    GTask *task;
+    MMModem3gppRegistrationState reg_state = MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN;
+
+    task = g_task_new (self, cancellable, callback, user_data);
+
+    /*
+     * On MT6789 MOLY Gen95, sending AT+COPS=0 while the modem is already in
+     * automatic selection mode (+COPS: 0) and actively searching right after
+     * +CFUN=1 restarts a full-band PLMN scan and blocks the primary AT channel
+     * for ~100s. When automatic registration is requested during SEARCHING,
+     * verify +COPS? first and skip redundant +COPS=0 if already in mode 0.
+     */
+    if (!operator_id) {
+        g_object_get (self,
+                      MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &reg_state,
+                      NULL);
+        if (reg_state == MM_MODEM_3GPP_REGISTRATION_STATE_SEARCHING) {
+            MMIfacePortAt *port;
+            GError *error = NULL;
+
+            port = mm_base_modem_peek_best_at_port (MM_BASE_MODEM (self), &error);
+            if (port) {
+                mm_base_modem_at_command_full (MM_BASE_MODEM (self),
+                                               port,
+                                               "+COPS?",
+                                               5,
+                                               FALSE,
+                                               FALSE,
+                                               cancellable,
+                                               (GAsyncReadyCallback) cops_mode_query_ready,
+                                               task);
+                return;
+            }
+            g_clear_error (&error);
+        }
+    }
+
+    iface_modem_3gpp_parent->register_in_network (
+        self,
+        operator_id,
+        cancellable,
+        (GAsyncReadyCallback) parent_register_in_network_ready,
+        task);
+}
+
 static void
 iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
 {
+    iface_modem_3gpp_parent = g_type_interface_peek_parent (iface);
+
     iface->load_initial_eps_bearer = NULL;
     iface->load_initial_eps_bearer_finish = NULL;
     iface->load_initial_eps_bearer_settings = load_initial_eps_settings;
     iface->load_initial_eps_bearer_settings_finish = load_initial_eps_settings_finish;
     iface->set_initial_eps_bearer_settings = set_initial_eps_settings;
     iface->set_initial_eps_bearer_settings_finish = set_initial_eps_settings_finish;
+    iface->register_in_network = register_in_network;
+    iface->register_in_network_finish = register_in_network_finish;
 }
 
 static void
