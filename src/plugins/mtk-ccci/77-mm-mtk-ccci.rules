@@ -1,15 +1,27 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 ACTION!="add|change|move|bind", GOTO="mm_mtk_ccci_end"
 
-# Mainline mtk_ccci platform modem (d0cf000.modem): match WWAN AT port & netdev
-SUBSYSTEM=="wwan", ENV{DEVTYPE}=="wwan_port", DRIVERS=="mtk-ccci", GOTO="mm_mtk_ccci_process"
-SUBSYSTEM=="net",  KERNEL=="wwan[0-9]*",      DRIVERS=="mtk-ccci", GOTO="mm_mtk_ccci_process"
+# Ignore dedicated VoLTE IMS links and eUICC/ATCI CMUX ports (wwan0at4/wwan0at5)
+SUBSYSTEM=="net",  KERNEL=="ims[0-9]*",           DRIVERS=="mtk-ccci", ENV{ID_MM_PORT_IGNORE}="1", GOTO="mm_mtk_ccci_end"
+SUBSYSTEM=="wwan", KERNEL=="wwan0at[45]",         DRIVERS=="mtk-ccci", ENV{ID_MM_PORT_IGNORE}="1", GOTO="mm_mtk_ccci_end"
+
+# Create secondary WWAN netdev (wwan1) for SIM2 as soon as wwan0 appears
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="wwan0", DRIVERS=="mtk-ccci", RUN+="/sbin/ip link add dev wwan1 parentdev wwan0 type wwan linkid 20"
+
+# SIM1: wwan0at0 (DLCI 3 primary), wwan0at1 (DLCI 2 secondary/URC), wwan0
+SUBSYSTEM=="wwan", KERNEL=="wwan0at0", ENV{DEVTYPE}=="wwan_port", DRIVERS=="mtk-ccci", ENV{ID_MM_MTK_CCCI_SIM}="1", ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-md1-sim1", ENV{ID_MM_PORT_TYPE_AT_PRIMARY}="1", GOTO="mm_mtk_ccci_process"
+SUBSYSTEM=="wwan", KERNEL=="wwan0at1", ENV{DEVTYPE}=="wwan_port", DRIVERS=="mtk-ccci", ENV{ID_MM_MTK_CCCI_SIM}="1", ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-md1-sim1", ENV{ID_MM_PORT_TYPE_AT_SECONDARY}="1", GOTO="mm_mtk_ccci_process"
+SUBSYSTEM=="net",  KERNEL=="wwan0",                               DRIVERS=="mtk-ccci", ENV{ID_MM_MTK_CCCI_SIM}="1", ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-md1-sim1", GOTO="mm_mtk_ccci_process"
+
+# SIM2: wwan0at2 (DLCI 8 primary), wwan0at3 (DLCI 7 secondary/URC), wwan1
+SUBSYSTEM=="wwan", KERNEL=="wwan0at2", ENV{DEVTYPE}=="wwan_port", DRIVERS=="mtk-ccci", ENV{ID_MM_MTK_CCCI_SIM}="2", ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-md1-sim2", ENV{ID_MM_PORT_TYPE_AT_PRIMARY}="1", GOTO="mm_mtk_ccci_process"
+SUBSYSTEM=="wwan", KERNEL=="wwan0at3", ENV{DEVTYPE}=="wwan_port", DRIVERS=="mtk-ccci", ENV{ID_MM_MTK_CCCI_SIM}="2", ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-md1-sim2", ENV{ID_MM_PORT_TYPE_AT_SECONDARY}="1", GOTO="mm_mtk_ccci_process"
+SUBSYSTEM=="net",  KERNEL=="wwan1",                               DRIVERS=="mtk-ccci", ENV{ID_MM_MTK_CCCI_SIM}="2", ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-md1-sim2", GOTO="mm_mtk_ccci_process"
+
 GOTO="mm_mtk_ccci_end"
 
 LABEL="mm_mtk_ccci_process"
 ENV{ID_MM_CANDIDATE}="1"
 ENV{ID_MM_DEVICE_PROCESS}="1"
 ENV{ID_MM_MTK_CCCI}="1"
-ENV{ID_MM_PHYSDEV_UID}="mtk-ccci-md1"
-SUBSYSTEM=="wwan", ATTR{type}=="AT", ENV{ID_MM_PORT_TYPE_AT_PRIMARY}="1"
 LABEL="mm_mtk_ccci_end"

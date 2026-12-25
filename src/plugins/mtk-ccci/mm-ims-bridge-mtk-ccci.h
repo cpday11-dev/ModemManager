@@ -17,12 +17,13 @@
 #include "mm-sms-at.h"
 #include "mm-call-at.h"
 
-#define MM_MTK_CCCI_IMS_BRIDGE_PATH "/run/mtk-ims-bridge.sock"
-#define MM_MTK_CCCI_IMS_BRIDGE_KEY  "mtk-ims-bridge"
+#define MM_MTK_CCCI_IMS_BRIDGE_PATH      "/run/mtk-ims-bridge.sock"
+#define MM_MTK_CCCI_IMS_BRIDGE_SLOT_FMT  "/run/mtk-ims-bridge-sim%u.sock"
+#define MM_MTK_CCCI_IMS_BRIDGE_KEY       "mtk-ims-bridge"
 
 typedef struct _MMMtkCcciImsBridge MMMtkCcciImsBridge;
 
-MMMtkCcciImsBridge *mm_mtk_ccci_ims_bridge_new  (MMBaseModem *modem);
+MMMtkCcciImsBridge *mm_mtk_ccci_ims_bridge_new  (MMBaseModem *modem, guint sim_slot);
 void                mm_mtk_ccci_ims_bridge_free (MMMtkCcciImsBridge *bridge);
 void                mm_mtk_ccci_ims_bridge_urc  (MMMtkCcciImsBridge *bridge, const gchar *line);
 

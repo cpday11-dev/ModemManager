@@ -56,6 +56,8 @@ struct _MMMtkCcciImsBridge {
     GSocket           *sock;       /* client socket, written non-blocking */
     GCancellable      *cancel;
     guint              drop_idle;  /* deferred drop after a failed write */
+    gchar             *socket_path;
+    gchar             *compat_symlink;
     dev_t              path_dev;   /* identity of the socket file we bound */
     ino_t              path_ino;
     gboolean           registered;
@@ -595,38 +597,49 @@ mm_mtk_ccci_ims_bridge_urc (MMMtkCcciImsBridge *b, const gchar *line)
 }
 
 MMMtkCcciImsBridge *
-mm_mtk_ccci_ims_bridge_new (MMBaseModem *modem)
+mm_mtk_ccci_ims_bridge_new (MMBaseModem *modem, guint sim_slot)
 {
     MMMtkCcciImsBridge *b = g_new0 (MMMtkCcciImsBridge, 1);
     g_autoptr(GSocketAddress) addr = NULL;
     g_autoptr(GError) error = NULL;
+    guint slot = sim_slot ? sim_slot : 1;
 
     b->modem = modem;
+    b->socket_path = g_strdup_printf (MM_MTK_CCCI_IMS_BRIDGE_SLOT_FMT, slot);
+    if (slot == 1)
+        b->compat_symlink = g_strdup (MM_MTK_CCCI_IMS_BRIDGE_PATH);
     b->mo = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_object_unref);
     b->call_reqs = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_object_unref);
     b->service = g_socket_service_new ();
-    unlink (MM_MTK_CCCI_IMS_BRIDGE_PATH);
-    addr = g_unix_socket_address_new (MM_MTK_CCCI_IMS_BRIDGE_PATH);
+    unlink (b->socket_path);
+    addr = g_unix_socket_address_new (b->socket_path);
     if (!g_socket_listener_add_address (G_SOCKET_LISTENER (b->service), addr,
                                         G_SOCKET_TYPE_STREAM,
                                         G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, &error)) {
         mm_obj_warn (modem, "ims bridge: cannot listen on %s: %s",
-                     MM_MTK_CCCI_IMS_BRIDGE_PATH, error->message);
+                     b->socket_path, error->message);
         g_clear_object (&b->service);
         return b;
     }
-    if (chmod (MM_MTK_CCCI_IMS_BRIDGE_PATH, 0600) < 0)
+    if (chmod (b->socket_path, 0600) < 0)
         mm_obj_warn (modem, "ims bridge: chmod failed: %s", g_strerror (errno));
+    if (b->compat_symlink) {
+        unlink (b->compat_symlink);
+        if (symlink (b->socket_path, b->compat_symlink) < 0)
+            mm_obj_warn (modem, "ims bridge: symlink %s -> %s failed: %s",
+                         b->compat_symlink, b->socket_path, g_strerror (errno));
+    }
     {
         struct stat st;
 
-        if (stat (MM_MTK_CCCI_IMS_BRIDGE_PATH, &st) == 0) {
+        if (stat (b->socket_path, &st) == 0) {
             b->path_dev = st.st_dev;
             b->path_ino = st.st_ino;
         }
     }
     g_signal_connect (b->service, "incoming", G_CALLBACK (on_incoming), b);
     g_socket_service_start (b->service);
+    mm_obj_msg (modem, "ims bridge: listening on %s (slot %u)", b->socket_path, slot);
     return b;
 }
 
@@ -646,13 +659,18 @@ mm_mtk_ccci_ims_bridge_free (MMMtkCcciImsBridge *b)
         g_socket_service_stop (b->service);
         g_socket_listener_close (G_SOCKET_LISTENER (b->service));
         g_clear_object (&b->service);
-        if (stat (MM_MTK_CCCI_IMS_BRIDGE_PATH, &st) == 0 &&
-            st.st_dev == b->path_dev && st.st_ino == b->path_ino)
-            unlink (MM_MTK_CCCI_IMS_BRIDGE_PATH);
+        if (b->socket_path && stat (b->socket_path, &st) == 0 &&
+            st.st_dev == b->path_dev && st.st_ino == b->path_ino) {
+            unlink (b->socket_path);
+            if (b->compat_symlink)
+                unlink (b->compat_symlink);
+        }
     }
     g_hash_table_unref (b->mo);
     g_hash_table_unref (b->call_reqs);
     g_free (b->call_number);
+    g_free (b->socket_path);
+    g_free (b->compat_symlink);
     g_free (b);
 }
 

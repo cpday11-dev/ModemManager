@@ -240,7 +240,8 @@ mm_device_grab_port (MMDevice       *self,
         return FALSE;
     }
     if (!g_strcmp0 ("net", mm_kernel_device_get_subsystem (kernel_port)) &&
-        mm_kernel_device_get_wwandev_sysfs_path (kernel_port)) {
+        mm_kernel_device_get_wwandev_sysfs_path (kernel_port) &&
+        !mm_kernel_device_get_property_as_boolean (kernel_port, "ID_MM_MTK_CCCI")) {
         /* This is a wwan netdevice, possibly a multiplexed one.
          * Multiplexed wwan netdevices do not have a lower device, so they won't fall in the
          * previous check verified for virtual ports, but require the same management.
