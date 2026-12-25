@@ -23,6 +23,7 @@
 #include "mm-iface-modem-3gpp.h"
 #include "mm-iface-modem-messaging.h"
 #include "mm-iface-modem-voice.h"
+#include "mm-call-list.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
 #include "mm-modem-helpers-mtk-ccci.h"
@@ -1005,7 +1006,17 @@ struct _MMBroadbandModemMtkCcci {
     MMBroadbandModem parent;
     MMBearerProperties *initial_eps_settings;
     MMMtkCcciImsBridge *ims_bridge;
+    gboolean powering_down;
+    gboolean was_registered;
+    gboolean bridge_reg_notified;
+    gboolean rf_recovery_in_progress;
+    guint rf_recovery_attempts;
+    guint rf_recovery_timer_id;
+    guint rf_recovery_delay_id;
+    gint64 last_rf_recovery_us;
 };
+
+static void schedule_rf_recovery_check (MMBroadbandModemMtkCcci *self);
 
 static void iface_modem_init (MMIfaceModemInterface *iface);
 static void iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface);
@@ -1266,6 +1277,7 @@ cops_mode_query_ready (MMBaseModem  *modem,
     if (response && parse_cops_mode (response, &mode) && mode == 0) {
         mm_obj_msg (self,
                     "modem already in automatic selection mode (+COPS: 0); skipping redundant +COPS=0");
+        schedule_rf_recovery_check (MM_BROADBAND_MODEM_MTK_CCCI (self));
         g_task_return_boolean (task, TRUE);
         g_object_unref (task);
         return;
@@ -1657,9 +1669,72 @@ power_up_ia_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 }
 
 static void
-power_up_cfun_query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+power_up_run_pre_rf_ia (MMBaseModem *modem, GTask *task)
 {
     MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (modem);
+    /*
+     * Stock MT6789 nvdata (NVRAM/NVD_DATA/D2A0_001) caches the previous SIM's
+     * ICCID and Initial Attach APN (mounted read-only on Linux). When a
+     * different SIM is cold-booted or MOLY gets stuck detached after a network
+     * detach, MOLY fails LTE attach (searching -> idle/denied) until the AP
+     * initializes MTK 4G data mode and sets an Initial Attach APN before RF
+     * power-up. Configure empty "" IA APN (3GPP TS 24.301 network-assigned
+     * default APN) or the user's explicit initial_eps_settings while RF is
+     * still off (CFUN=4).
+     */
+    static const MMBaseModemAtCommand base_cmds[] = {
+        { "+EGTYPE=4", 10, FALSE, optional_at_continue },
+        { "+EAPNLOCK=1", 10, FALSE, optional_at_continue },
+        { "+EAPNSET", 10, FALSE, optional_at_continue },
+        { "+EAPNSET=\"ims\",1,\"\",\"\"", 10, FALSE, optional_at_continue },
+        { "+EAPNSET=\"ims\",2,\"type=ims;protocol=IPV4V6;roaming_protocol=IPV4V6;authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=0;inactive_timer=0\"",
+          10, FALSE, optional_at_continue },
+        { "+EAPNLOCK=0", 10, FALSE, optional_at_continue },
+        { "+ECNCFG=1,,,1,1,1", 10, FALSE, optional_at_continue },
+        { NULL, 10, FALSE, optional_at_continue },
+        { "+EIAREG=1", 10, FALSE, optional_at_continue },
+        { "+EDALLOW=1", 10, FALSE, optional_at_continue },
+        { NULL }
+    };
+    PowerUpIaCtx *ctx = g_new0 (PowerUpIaCtx, 1);
+    const gchar *apn = "";
+    const gchar *user = "";
+    const gchar *pwd = "";
+    const gchar *proto = "IPV4V6";
+    guint authtype = 0;
+
+    if (self->initial_eps_settings) {
+        const gchar *cfg_apn = mm_bearer_properties_get_apn (self->initial_eps_settings);
+        const gchar *cfg_user = mm_bearer_properties_get_user (self->initial_eps_settings);
+        const gchar *cfg_pwd = mm_bearer_properties_get_password (self->initial_eps_settings);
+
+        if (cfg_apn && mm_mtk_ccci_valid_apn (cfg_apn))
+            apn = cfg_apn;
+        if (cfg_user && mm_mtk_ccci_valid_cred (cfg_user))
+            user = cfg_user;
+        if (cfg_pwd && mm_mtk_ccci_valid_cred (cfg_pwd))
+            pwd = cfg_pwd;
+        proto = mtk_ip_protocol (mm_bearer_properties_get_ip_type (self->initial_eps_settings));
+        authtype = mtk_auth_type (user, pwd,
+                                  mm_bearer_properties_get_allowed_auth (self->initial_eps_settings));
+    }
+
+    G_STATIC_ASSERT (G_N_ELEMENTS (base_cmds) <= G_N_ELEMENTS (ctx->commands));
+    memcpy (ctx->commands, base_cmds, sizeof (base_cmds));
+    ctx->ia_cmd = g_strdup_printf ("+EIAAPN=\"%s\",0,\"%s\",\"%s\",%u,\"%s\",\"%s\"",
+                                   apn, proto, proto, authtype, user, pwd);
+    ctx->commands[7].command = ctx->ia_cmd;
+    g_task_set_task_data (task, ctx, (GDestroyNotify) power_up_ia_ctx_free);
+
+    mm_obj_msg (modem, "initializing MTK pre-RF LTE attach (IA APN='%s', proto=%s)",
+                apn, proto);
+    mm_base_modem_at_sequence (modem, ctx->commands, NULL, NULL,
+                               (GAsyncReadyCallback) power_up_ia_ready, task);
+}
+
+static void
+power_up_cfun_query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
     g_autoptr(GError) error = NULL;
     const gchar *response;
     guint state = 0;
@@ -1671,71 +1746,18 @@ power_up_cfun_query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         return;
     }
 
-    /*
-     * Stock MT6789 nvdata (NVRAM/NVD_DATA/D2A0_001) caches the previous SIM's
-     * ICCID and Initial Attach APN (mounted read-only on Linux). When a
-     * different SIM is cold-booted, MOLY fails LTE attach (searching -> denied)
-     * until the AP initializes MTK 4G data mode and sets an Initial Attach APN
-     * before RF power-up. Configure empty "" IA APN (3GPP TS 24.301 network-
-     * assigned default APN) or the user's explicit initial_eps_settings while
-     * RF is still off (CFUN=4).
-     */
-    {
-        static const MMBaseModemAtCommand base_cmds[] = {
-            { "+EGTYPE=4", 10, FALSE, optional_at_continue },
-            { "+EAPNLOCK=1", 10, FALSE, optional_at_continue },
-            { "+EAPNSET", 10, FALSE, optional_at_continue },
-            { "+EAPNSET=\"ims\",1,\"\",\"\"", 10, FALSE, optional_at_continue },
-            { "+EAPNSET=\"ims\",2,\"type=ims;protocol=IPV4V6;roaming_protocol=IPV4V6;authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=0;inactive_timer=0\"",
-              10, FALSE, optional_at_continue },
-            { "+EAPNLOCK=0", 10, FALSE, optional_at_continue },
-            { "+ECNCFG=1,,,1,1,1", 10, FALSE, optional_at_continue },
-            { NULL, 10, FALSE, optional_at_continue },
-            { "+EIAREG=1", 10, FALSE, optional_at_continue },
-            { "+EDALLOW=1", 10, FALSE, optional_at_continue },
-            { NULL }
-        };
-        PowerUpIaCtx *ctx = g_new0 (PowerUpIaCtx, 1);
-        const gchar *apn = "";
-        const gchar *user = "";
-        const gchar *pwd = "";
-        const gchar *proto = "IPV4V6";
-        guint authtype = 0;
-
-        if (self->initial_eps_settings) {
-            const gchar *cfg_apn = mm_bearer_properties_get_apn (self->initial_eps_settings);
-            const gchar *cfg_user = mm_bearer_properties_get_user (self->initial_eps_settings);
-            const gchar *cfg_pwd = mm_bearer_properties_get_password (self->initial_eps_settings);
-
-            if (cfg_apn && mm_mtk_ccci_valid_apn (cfg_apn))
-                apn = cfg_apn;
-            if (cfg_user && mm_mtk_ccci_valid_cred (cfg_user))
-                user = cfg_user;
-            if (cfg_pwd && mm_mtk_ccci_valid_cred (cfg_pwd))
-                pwd = cfg_pwd;
-            proto = mtk_ip_protocol (mm_bearer_properties_get_ip_type (self->initial_eps_settings));
-            authtype = mtk_auth_type (user, pwd,
-                                      mm_bearer_properties_get_allowed_auth (self->initial_eps_settings));
-        }
-
-        G_STATIC_ASSERT (G_N_ELEMENTS (base_cmds) <= G_N_ELEMENTS (ctx->commands));
-        memcpy (ctx->commands, base_cmds, sizeof (base_cmds));
-        ctx->ia_cmd = g_strdup_printf ("+EIAAPN=\"%s\",0,\"%s\",\"%s\",%u,\"%s\",\"%s\"",
-                                       apn, proto, proto, authtype, user, pwd);
-        ctx->commands[7].command = ctx->ia_cmd;
-        g_task_set_task_data (task, ctx, (GDestroyNotify) power_up_ia_ctx_free);
-
-        mm_obj_msg (modem, "initializing MTK pre-RF LTE attach (IA APN='%s', proto=%s)",
-                    apn, proto);
-        mm_base_modem_at_sequence (modem, ctx->commands, NULL, NULL,
-                                   (GAsyncReadyCallback) power_up_ia_ready, task);
-    }
+    power_up_run_pre_rf_ia (modem, task);
 }
 
 static void
-power_up (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data)
+power_up (MMIfaceModem *iface, GAsyncReadyCallback callback, gpointer user_data)
 {
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (iface);
     GTask *task = g_task_new (self, NULL, callback, user_data);
+
+    self->powering_down = FALSE;
+    self->rf_recovery_attempts = 0;
+    g_clear_handle_id (&self->rf_recovery_timer_id, g_source_remove);
 
     mm_base_modem_at_command (MM_BASE_MODEM (self), "+CFUN?", 5, FALSE,
                               (GAsyncReadyCallback) power_up_cfun_query_ready, task);
@@ -1748,9 +1770,259 @@ power_up_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
 }
 
 static void
-power_down (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data)
+power_down (MMIfaceModem *iface, GAsyncReadyCallback callback, gpointer user_data)
 {
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (iface);
+
+    self->powering_down = TRUE;
+    self->was_registered = FALSE;
+    g_clear_handle_id (&self->rf_recovery_timer_id, g_source_remove);
+    if (self->rf_recovery_delay_id) {
+        g_clear_handle_id (&self->rf_recovery_delay_id, g_source_remove);
+        self->rf_recovery_in_progress = FALSE;
+    }
+
     mm_base_modem_at_command (MM_BASE_MODEM (self), "+CFUN=4", 30, FALSE, callback, user_data);
+}
+
+static void
+count_live_calls_cb (MMBaseCall *call, gpointer user_data)
+{
+    gboolean *has_call = user_data;
+    MMCallState st = mm_base_call_get_state (call);
+
+    if (st != MM_CALL_STATE_TERMINATED && st != MM_CALL_STATE_UNKNOWN)
+        *has_call = TRUE;
+}
+
+static gboolean
+modem_has_active_voice_call (MMBroadbandModemMtkCcci *self)
+{
+    g_autoptr(MMCallList) call_list = NULL;
+    gboolean has_call = FALSE;
+
+    if (self->ims_bridge && mm_mtk_ccci_ims_bridge_has_call (self->ims_bridge))
+        return TRUE;
+
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &call_list, NULL);
+    if (call_list)
+        mm_call_list_foreach (call_list, count_live_calls_cb, &has_call);
+    return has_call;
+}
+
+static gboolean
+modem_should_recover_rf (MMBroadbandModemMtkCcci *self,
+                         MMModem3gppRegistrationState *out_reg_state)
+{
+    MMModemState modem_state = MM_MODEM_STATE_UNKNOWN;
+    MMModem3gppRegistrationState reg_state = MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN;
+
+    if (self->powering_down)
+        return FALSE;
+
+    g_object_get (self,
+                  MM_IFACE_MODEM_STATE, &modem_state,
+                  MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &reg_state,
+                  NULL);
+
+    if (modem_state != MM_MODEM_STATE_ENABLED)
+        return FALSE;
+
+    if (reg_state != MM_MODEM_3GPP_REGISTRATION_STATE_IDLE &&
+        reg_state != MM_MODEM_3GPP_REGISTRATION_STATE_DENIED)
+        return FALSE;
+
+    if (out_reg_state)
+        *out_reg_state = reg_state;
+    return TRUE;
+}
+
+static guint
+rf_recovery_cooldown_sec (guint attempts)
+{
+    if (attempts == 0)
+        return 0;
+    if (attempts == 1)
+        return 60;
+    if (attempts == 2)
+        return 180;
+    return 300;
+}
+
+static void
+rf_recovery_power_up_ready (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (source);
+    g_autoptr(GError) error = NULL;
+
+    self->rf_recovery_in_progress = FALSE;
+    self->was_registered = FALSE;
+
+    if (!g_task_propagate_boolean (G_TASK (res), &error))
+        mm_obj_warn (self, "RF recovery failed: %s", error->message);
+    else
+        mm_obj_msg (self, "RF recovery completed; waiting for LTE re-attachment");
+
+    schedule_rf_recovery_check (self);
+}
+
+static gboolean
+rf_recovery_resume_cb (gpointer user_data)
+{
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (user_data);
+    GTask *task;
+
+    self->rf_recovery_delay_id = 0;
+    if (self->powering_down) {
+        self->rf_recovery_in_progress = FALSE;
+        return G_SOURCE_REMOVE;
+    }
+
+    task = g_task_new (self, NULL, rf_recovery_power_up_ready, NULL);
+    power_up_run_pre_rf_ia (MM_BASE_MODEM (self), task);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+rf_recovery_cfun4_ready (MMBaseModem *modem, GAsyncResult *res, MMBroadbandModemMtkCcci *self)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!mm_base_modem_at_command_finish (modem, res, &error)) {
+        mm_obj_warn (self, "RF recovery +CFUN=4 failed: %s", error->message);
+        self->rf_recovery_in_progress = FALSE;
+        schedule_rf_recovery_check (self);
+        g_object_unref (self);
+        return;
+    }
+    if (self->powering_down) {
+        self->rf_recovery_in_progress = FALSE;
+        g_object_unref (self);
+        return;
+    }
+
+    /* Brief settle delay before re-initializing IA APN and re-enabling RF. */
+    self->rf_recovery_delay_id = g_timeout_add_seconds_full (
+        G_PRIORITY_DEFAULT, 1, rf_recovery_resume_cb, self, g_object_unref);
+}
+
+static void
+rf_recovery_cfun_query_ready (MMBaseModem *modem, GAsyncResult *res, MMBroadbandModemMtkCcci *self)
+{
+    g_autoptr(GError) error = NULL;
+    const gchar *response;
+    guint state = 0;
+
+    response = mm_base_modem_at_command_finish (modem, res, &error);
+    if (!response || !mm_3gpp_parse_cfun_query_response (response, &state, NULL) ||
+        state != 1 || !modem_should_recover_rf (self, NULL) ||
+        modem_has_active_voice_call (self)) {
+        self->rf_recovery_in_progress = FALSE;
+        g_object_unref (self);
+        return;
+    }
+
+    self->last_rf_recovery_us = g_get_monotonic_time ();
+    self->rf_recovery_attempts++;
+    mm_obj_msg (self, "cycling RF (+CFUN=4 -> pre-RF IA -> +EFUN=1/+CFUN=1) to recover LTE registration (attempt %u)",
+                self->rf_recovery_attempts);
+    mm_base_modem_at_command (modem, "+CFUN=4", 30, FALSE,
+                              (GAsyncReadyCallback) rf_recovery_cfun4_ready, self);
+}
+
+static gboolean
+rf_recovery_timer_cb (gpointer user_data)
+{
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (user_data);
+    MMModem3gppRegistrationState reg_state = MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN;
+
+    self->rf_recovery_timer_id = 0;
+    if (self->rf_recovery_in_progress || !modem_should_recover_rf (self, &reg_state))
+        return G_SOURCE_REMOVE;
+
+    if (modem_has_active_voice_call (self)) {
+        mm_obj_dbg (self, "deferring RF recovery during active voice call");
+        self->rf_recovery_timer_id = g_timeout_add_seconds (30, rf_recovery_timer_cb, self);
+        return G_SOURCE_REMOVE;
+    }
+
+    self->rf_recovery_in_progress = TRUE;
+    mm_obj_msg (self, "3GPP registration stuck in '%s'; checking +CFUN? for RF recovery",
+                mm_modem_3gpp_registration_state_get_string (reg_state));
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CFUN?", 5, FALSE,
+                              (GAsyncReadyCallback) rf_recovery_cfun_query_ready,
+                              g_object_ref (self));
+    return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_rf_recovery_check (MMBroadbandModemMtkCcci *self)
+{
+    guint delay;
+    gint64 min_cd_us;
+
+    if (self->rf_recovery_in_progress || self->rf_recovery_timer_id)
+        return;
+    if (!modem_should_recover_rf (self, NULL))
+        return;
+
+    delay = self->was_registered ? 12 : 25;
+    min_cd_us = (gint64) rf_recovery_cooldown_sec (self->rf_recovery_attempts) * G_USEC_PER_SEC;
+    if (self->last_rf_recovery_us > 0 && min_cd_us > 0) {
+        gint64 elapsed = g_get_monotonic_time () - self->last_rf_recovery_us;
+
+        if (elapsed < min_cd_us) {
+            guint rem = (guint) ((min_cd_us - elapsed + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC);
+
+            if (rem > delay)
+                delay = rem;
+        }
+    }
+
+    mm_obj_dbg (self, "scheduling MTK RF recovery check in %us (attempts=%u)",
+                delay, self->rf_recovery_attempts);
+    self->rf_recovery_timer_id = g_timeout_add_seconds (delay, rf_recovery_timer_cb, self);
+}
+
+static void
+modem_state_or_reg_changed (MMBroadbandModemMtkCcci *self,
+                            GParamSpec              *pspec G_GNUC_UNUSED,
+                            gpointer                 user_data G_GNUC_UNUSED)
+{
+    MMModemState modem_state = MM_MODEM_STATE_UNKNOWN;
+    MMModem3gppRegistrationState reg_state = MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN;
+
+    if (self->powering_down)
+        return;
+
+    g_object_get (self,
+                  MM_IFACE_MODEM_STATE, &modem_state,
+                  MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &reg_state,
+                  NULL);
+
+    if (mm_modem_3gpp_registration_state_is_registered (reg_state)) {
+        self->was_registered = TRUE;
+        self->rf_recovery_attempts = 0;
+        g_clear_handle_id (&self->rf_recovery_timer_id, g_source_remove);
+        if (!self->bridge_reg_notified && self->ims_bridge) {
+            self->bridge_reg_notified = TRUE;
+            mm_mtk_ccci_ims_bridge_urc (self->ims_bridge, "+MTKREG: 1");
+        }
+        return;
+    }
+
+    if (self->bridge_reg_notified &&
+        (reg_state == MM_MODEM_3GPP_REGISTRATION_STATE_IDLE ||
+         reg_state == MM_MODEM_3GPP_REGISTRATION_STATE_DENIED)) {
+        self->bridge_reg_notified = FALSE;
+        if (self->ims_bridge)
+            mm_mtk_ccci_ims_bridge_urc (self->ims_bridge, "+MTKREG: 0");
+    }
+
+    if (modem_should_recover_rf (self, NULL))
+        schedule_rf_recovery_check (self);
+    else
+        g_clear_handle_id (&self->rf_recovery_timer_id, g_source_remove);
 }
 
 static gboolean
@@ -2032,6 +2304,14 @@ mm_broadband_modem_mtk_ccci_init (MMBroadbandModemMtkCcci *self)
 {
     self->ims_bridge = mm_mtk_ccci_ims_bridge_new (MM_BASE_MODEM (self));
     g_object_set_data (G_OBJECT (self), MM_MTK_CCCI_IMS_BRIDGE_KEY, self->ims_bridge);
+    g_signal_connect (self,
+                      "notify::" MM_IFACE_MODEM_STATE,
+                      G_CALLBACK (modem_state_or_reg_changed),
+                      NULL);
+    g_signal_connect (self,
+                      "notify::" MM_IFACE_MODEM_3GPP_REGISTRATION_STATE,
+                      G_CALLBACK (modem_state_or_reg_changed),
+                      NULL);
 }
 
 static void
@@ -2039,6 +2319,9 @@ modem_dispose (GObject *object)
 {
     MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (object);
 
+    self->powering_down = TRUE;
+    g_clear_handle_id (&self->rf_recovery_timer_id, g_source_remove);
+    g_clear_handle_id (&self->rf_recovery_delay_id, g_source_remove);
     g_object_set_data (object, MM_MTK_CCCI_IMS_BRIDGE_KEY, NULL);
     g_clear_pointer (&self->ims_bridge, mm_mtk_ccci_ims_bridge_free);
     G_OBJECT_CLASS (mm_broadband_modem_mtk_ccci_parent_class)->dispose (object);
