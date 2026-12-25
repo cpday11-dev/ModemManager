@@ -1596,6 +1596,7 @@ power_up_radio_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     static const MMBaseModemAtCommand post_commands[] = {
         { "+ECFGSET=\"disable_cs_call\",\"0\"", 5, FALSE, optional_at_continue },
         { "+ECFGSET=\"disable_sms\",\"0\"", 5, FALSE, optional_at_continue },
+        { "+EAIC=0", 5, FALSE, optional_at_continue },
         { "+CLIP=1", 5, FALSE, optional_at_continue },
         { "+COLP=1", 5, FALSE, optional_at_continue },
         { "+CSSN=1,1", 5, FALSE, optional_at_continue },
