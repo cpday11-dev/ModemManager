@@ -1381,6 +1381,8 @@ struct _MMBroadbandModemMtkCcci {
     guint rf_recovery_timer_id;
     guint rf_recovery_delay_id;
     gint64 last_rf_recovery_us;
+    guint reg_poll_timer_id;
+    gboolean reg_poll_in_progress;
 };
 
 static gboolean
@@ -2401,6 +2403,7 @@ power_down (MMIfaceModem *iface, GAsyncReadyCallback callback, gpointer user_dat
     self->radio_wanted = FALSE;
     self->data_allowed = FALSE;
     self->was_registered = FALSE;
+    g_clear_handle_id (&self->reg_poll_timer_id, g_source_remove);
     g_clear_handle_id (&self->rf_recovery_timer_id, g_source_remove);
     if (self->rf_recovery_delay_id) {
         g_clear_handle_id (&self->rf_recovery_delay_id, g_source_remove);
@@ -2617,6 +2620,75 @@ schedule_rf_recovery_check (MMBroadbandModemMtkCcci *self)
 }
 
 static void
+searching_reg_poll_ready (MMIfaceModem3gpp *iface,
+                          GAsyncResult     *res,
+                          gpointer          user_data G_GNUC_UNUSED)
+{
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (iface);
+    g_autoptr(GError) error = NULL;
+
+    self->reg_poll_in_progress = FALSE;
+    if (!mm_iface_modem_3gpp_run_registration_checks_finish (iface, res, &error))
+        mm_obj_dbg (self, "searching registration poll error: %s", error->message);
+}
+
+static gboolean
+searching_reg_poll_cb (gpointer user_data)
+{
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (user_data);
+    MMModemState modem_state = MM_MODEM_STATE_UNKNOWN;
+    MMModem3gppRegistrationState reg_state = MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN;
+
+    if (self->powering_down) {
+        self->reg_poll_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    g_object_get (self,
+                  MM_IFACE_MODEM_STATE, &modem_state,
+                  MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &reg_state,
+                  NULL);
+
+    if (mm_modem_3gpp_registration_state_is_registered (reg_state) ||
+        modem_state < MM_MODEM_STATE_ENABLED) {
+        self->reg_poll_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    if (reg_state != MM_MODEM_3GPP_REGISTRATION_STATE_SEARCHING &&
+        reg_state != MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN) {
+        self->reg_poll_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    if (!self->reg_poll_in_progress && !self->rf_recovery_in_progress) {
+        self->reg_poll_in_progress = TRUE;
+        mm_iface_modem_3gpp_run_registration_checks (
+            MM_IFACE_MODEM_3GPP (self),
+            (GAsyncReadyCallback) searching_reg_poll_ready,
+            NULL);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+schedule_searching_reg_poll (MMBroadbandModemMtkCcci *self)
+{
+    if (self->reg_poll_timer_id || self->powering_down)
+        return;
+    /*
+     * On MT6789 MOLY DSDS, secondary SIM (Protocol 2) registers on the network
+     * cleanly via +EFUN=3/+CFUN=1 without emitting unsolicited +CREG/+CEREG
+     * URCs. Poll registration checks every 5s strictly while SEARCHING so
+     * ModemManager transitions to REGISTERED immediately with zero overhead
+     * once registered.
+     */
+    mm_obj_dbg (self, "enabling 5s registration poll while searching on SIM%u",
+                self->sim_slot ? self->sim_slot : 1U);
+    self->reg_poll_timer_id = g_timeout_add_seconds (5, searching_reg_poll_cb, self);
+}
+
+static void
 modem_state_or_reg_changed (MMBroadbandModemMtkCcci *self,
                             GParamSpec              *pspec G_GNUC_UNUSED,
                             gpointer                 user_data G_GNUC_UNUSED)
@@ -2635,6 +2707,7 @@ modem_state_or_reg_changed (MMBroadbandModemMtkCcci *self,
     if (mm_modem_3gpp_registration_state_is_registered (reg_state)) {
         self->was_registered = TRUE;
         self->rf_recovery_attempts = 0;
+        g_clear_handle_id (&self->reg_poll_timer_id, g_source_remove);
         g_clear_handle_id (&self->rf_recovery_timer_id, g_source_remove);
         if (!self->bridge_reg_notified && self->ims_bridge) {
             self->bridge_reg_notified = TRUE;
@@ -2642,6 +2715,13 @@ modem_state_or_reg_changed (MMBroadbandModemMtkCcci *self,
         }
         return;
     }
+
+    if ((modem_state == MM_MODEM_STATE_ENABLED || modem_state == MM_MODEM_STATE_SEARCHING) &&
+        (reg_state == MM_MODEM_3GPP_REGISTRATION_STATE_SEARCHING ||
+         reg_state == MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN))
+        schedule_searching_reg_poll (self);
+    else
+        g_clear_handle_id (&self->reg_poll_timer_id, g_source_remove);
 
     if (self->bridge_reg_notified &&
         (reg_state == MM_MODEM_3GPP_REGISTRATION_STATE_IDLE ||
@@ -3031,6 +3111,7 @@ modem_dispose (GObject *object)
     self->radio_wanted = FALSE;
     self->data_allowed = FALSE;
     mtk_ccci_modems = g_list_remove (mtk_ccci_modems, self);
+    g_clear_handle_id (&self->reg_poll_timer_id, g_source_remove);
     g_clear_handle_id (&self->rf_recovery_timer_id, g_source_remove);
     g_clear_handle_id (&self->rf_recovery_delay_id, g_source_remove);
     g_object_set_data (object, MM_MTK_CCCI_IMS_BRIDGE_KEY, NULL);
