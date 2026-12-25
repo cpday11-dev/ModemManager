@@ -224,6 +224,8 @@ struct _MMBearerMtkCcci {
     GTask *pending;
     guint if_id;
     gboolean have_if_id;
+    guint aid;
+    gboolean have_aid;
 };
 
 G_DEFINE_TYPE (MMBearerMtkCcci, mm_bearer_mtk_ccci, MM_TYPE_BROADBAND_BEARER)
@@ -253,6 +255,8 @@ typedef struct {
     gboolean have_eif_v4;
     gboolean have_eif_v6;
     gboolean link_lost;
+    gboolean have_aid;
+    guint aid;
     guint eif_id;
     guint eif_addr_type;
     MMMtkCcciEif eif_v4;
@@ -308,6 +312,25 @@ connect_cleanup_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 }
 
 static void
+connect_cleanup_contrdp_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    ConnectContext *ctx = g_task_get_task_data (task);
+    g_autoptr(GError) error = NULL;
+    const gchar *response;
+    guint cid = 0;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (response && (mm_mtk_ccci_parse_contrdp_cid (response, ctx->apn, NULL, &cid) ||
+                     mm_mtk_ccci_parse_contrdp_cid (response, NULL, NULL, &cid))) {
+        g_autofree gchar *cmd = g_strdup_printf ("+EAPNACT=0,%u", cid);
+
+        connect_command (task, cmd, 30, (GAsyncReadyCallback) connect_cleanup_ready);
+        return;
+    }
+    connect_cleanup (task);
+}
+
+static void
 connect_cleanup_edretry_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     g_autoptr(GError) error = NULL;
@@ -326,7 +349,14 @@ connect_cleanup (GTask *task)
 
     if (ctx->activated) {
         ctx->activated = FALSE;
-        connect_command (task, "+EAPNACT=0,0", 30, (GAsyncReadyCallback) connect_cleanup_ready);
+        if (ctx->have_aid) {
+            g_autofree gchar *cmd = g_strdup_printf ("+EAPNACT=0,%u", ctx->aid);
+
+            connect_command (task, cmd, 30, (GAsyncReadyCallback) connect_cleanup_ready);
+        } else {
+            connect_command (task, "+CGCONTRDP", 10,
+                             (GAsyncReadyCallback) connect_cleanup_contrdp_ready);
+        }
         return;
     }
     if (ctx->reset_retry_needed) {
@@ -339,6 +369,7 @@ connect_cleanup (GTask *task)
     if (self->pending == task)
         self->pending = NULL;
     self->have_if_id = FALSE;
+    self->have_aid = FALSE;
     g_task_return_error (task, g_steal_pointer (&ctx->error));
     g_object_unref (task);
 }
@@ -417,6 +448,39 @@ retry_deact_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     connect_command (task, cmd, 10, (GAsyncReadyCallback) retry_edretry_ready);
 }
 
+static void
+retry_contrdp_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    ConnectContext *ctx = g_task_get_task_data (task);
+    GCancellable *cancellable = g_task_get_cancellable (task);
+    g_autoptr(GError) error = NULL;
+    const gchar *response;
+    guint cid = 0;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (cancellable && g_cancellable_is_cancelled (cancellable)) {
+        connect_fail (task, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                 "CCCI connect cancelled"));
+        return;
+    }
+    if (response && (mm_mtk_ccci_parse_contrdp_cid (response, ctx->apn, NULL, &cid) ||
+                     mm_mtk_ccci_parse_contrdp_cid (response, NULL, NULL, &cid))) {
+        g_autofree gchar *cmd = g_strdup_printf ("+EAPNACT=0,%u", cid);
+
+        mm_obj_msg (g_task_get_source_object (task),
+                    "deactivating leftover PDN context cid %u before retry", cid);
+        connect_command (task, cmd, 30, (GAsyncReadyCallback) retry_deact_ready);
+        return;
+    }
+    /* No active non-IMS PDN to deactivate; proceed directly to retry throttle clear. */
+    ctx->reset_retry_needed = FALSE;
+    {
+        g_autofree gchar *cmd = g_strdup_printf ("+EDRETRY=1,\"%s\"", ctx->apn);
+
+        connect_command (task, cmd, 10, (GAsyncReadyCallback) retry_edretry_ready);
+    }
+}
+
 static gboolean
 bind_wwan0_if_id (guint net_if)
 {
@@ -478,8 +542,8 @@ connect_command_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
                              "PDN activation failed (%s); resetting PDN/retry state and retrying once in 2s",
                              error->message);
                 g_clear_error (&error);
-                connect_command (task, "+EAPNACT=0,0", 30,
-                                 (GAsyncReadyCallback) retry_deact_ready);
+                connect_command (task, "+CGCONTRDP", 10,
+                                 (GAsyncReadyCallback) retry_contrdp_ready);
                 return;
             }
         }
@@ -489,6 +553,12 @@ connect_command_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     }
     if (ctx->step == CONNECT_DNS) {
         gboolean got_any_dns = FALSE;
+        const gchar *eif_addr = ctx->have_eif_v4 ? ctx->eif_v4.address :
+                                (ctx->have_eif_v6 ? ctx->eif_v6.address : NULL);
+
+        if (mm_mtk_ccci_parse_contrdp_cid (response, ctx->apn, eif_addr, &ctx->aid) ||
+            mm_mtk_ccci_parse_contrdp_cid (response, NULL, eif_addr, &ctx->aid))
+            ctx->have_aid = TRUE;
 
         if (ctx->ip_config) {
             g_autoptr(GError) v4_err = NULL;
@@ -641,6 +711,8 @@ connect_step (GTask *task)
     case CONNECT_DONE:
         self->if_id = ctx->eif_id;
         self->have_if_id = TRUE;
+        self->aid = ctx->aid;
+        self->have_aid = ctx->have_aid;
         if (self->pending == task)
             self->pending = NULL;
         g_task_return_pointer (task,
@@ -703,30 +775,119 @@ connect_3gpp_finish (MMBroadbandBearer *self, GAsyncResult *res, GError **error)
     return g_task_propagate_pointer (G_TASK (res), error);
 }
 
+typedef struct {
+    MMBaseModem *modem;
+    gchar *apn;
+    gboolean tried_contrdp;
+    gboolean have_tried_cid;
+    guint tried_cid;
+} DisconnectContext;
+
+static void
+disconnect_context_free (DisconnectContext *ctx)
+{
+    g_clear_object (&ctx->modem);
+    g_free (ctx->apn);
+    g_free (ctx);
+}
+
+static void disconnect_contrdp_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task);
+
 static void
 disconnect_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     MMBearerMtkCcci *self = g_task_get_source_object (task);
+    DisconnectContext *ctx = g_task_get_task_data (task);
     GError *error = NULL;
 
-    if (!mm_base_modem_at_command_finish (modem, res, &error))
-        g_task_return_error (task, error);
-    else {
+    if (!mm_base_modem_at_command_finish (modem, res, &error)) {
+        /*
+         * If the cached AID was already inactive (CME 54015) or mismatched,
+         * fall back once to +CGCONTRDP to locate the real active data CID.
+         */
+        if (!ctx->tried_contrdp) {
+            mm_obj_dbg (self, "PDN deactivate failed (%s); checking +CGCONTRDP for active CID",
+                        error->message);
+            g_clear_error (&error);
+            ctx->tried_contrdp = TRUE;
+            mm_base_modem_at_command (modem, "+CGCONTRDP", 10, FALSE,
+                                      (GAsyncReadyCallback) disconnect_contrdp_ready, task);
+            return;
+        }
+        if (error->message && strstr (error->message, "54015")) {
+            mm_obj_dbg (self, "PDN already inactive (%s); treating as disconnected", error->message);
+            g_clear_error (&error);
+            self->have_if_id = FALSE;
+            self->have_aid = FALSE;
+            g_task_return_boolean (task, TRUE);
+        } else {
+            g_task_return_error (task, error);
+        }
+    } else {
         self->have_if_id = FALSE;
+        self->have_aid = FALSE;
         g_task_return_boolean (task, TRUE);
     }
     g_object_unref (task);
 }
 
 static void
-disconnect_3gpp (MMBroadbandBearer *self, MMBroadbandModem *modem,
+disconnect_contrdp_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    MMBearerMtkCcci *self = g_task_get_source_object (task);
+    DisconnectContext *ctx = g_task_get_task_data (task);
+    g_autoptr(GError) error = NULL;
+    const gchar *response;
+    guint cid = 0;
+
+    response = mm_base_modem_at_command_finish (modem, res, &error);
+    if (response && (mm_mtk_ccci_parse_contrdp_cid (response, ctx->apn, NULL, &cid) ||
+                     mm_mtk_ccci_parse_contrdp_cid (response, NULL, NULL, &cid))) {
+        if (!ctx->have_tried_cid || cid != ctx->tried_cid) {
+            g_autofree gchar *cmd = g_strdup_printf ("+EAPNACT=0,%u", cid);
+
+            ctx->have_tried_cid = TRUE;
+            ctx->tried_cid = cid;
+            mm_obj_msg (self, "deactivating PDN context cid %u", cid);
+            mm_base_modem_at_command (modem, cmd, 30, FALSE,
+                                      (GAsyncReadyCallback) disconnect_ready, task);
+            return;
+        }
+    }
+
+    /* No matching active PDN context remains in +CGCONTRDP. */
+    self->have_if_id = FALSE;
+    self->have_aid = FALSE;
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+disconnect_3gpp (MMBroadbandBearer *_self, MMBroadbandModem *modem,
                  MMPortSerialAt *primary, MMPortSerialAt *secondary, MMPort *data,
                  guint cid, GAsyncReadyCallback callback, gpointer user_data)
 {
+    MMBearerMtkCcci *self = MM_BEARER_MTK_CCCI (_self);
+    MMBearerProperties *config = mm_base_bearer_peek_config (MM_BASE_BEARER (self));
     GTask *task = g_task_new (self, NULL, callback, user_data);
+    DisconnectContext *ctx = g_new0 (DisconnectContext, 1);
 
-    mm_base_modem_at_command (MM_BASE_MODEM (modem), "+EAPNACT=0,0", 30, FALSE,
-                              (GAsyncReadyCallback) disconnect_ready, task);
+    ctx->modem = g_object_ref (MM_BASE_MODEM (modem));
+    ctx->apn = g_strdup (config ? mm_bearer_properties_get_apn (config) : NULL);
+    g_task_set_task_data (task, ctx, (GDestroyNotify) disconnect_context_free);
+
+    if (self->have_aid) {
+        g_autofree gchar *cmd = g_strdup_printf ("+EAPNACT=0,%u", self->aid);
+
+        ctx->have_tried_cid = TRUE;
+        ctx->tried_cid = self->aid;
+        mm_base_modem_at_command (MM_BASE_MODEM (modem), cmd, 30, FALSE,
+                                  (GAsyncReadyCallback) disconnect_ready, task);
+    } else {
+        ctx->tried_contrdp = TRUE;
+        mm_base_modem_at_command (MM_BASE_MODEM (modem), "+CGCONTRDP", 10, FALSE,
+                                  (GAsyncReadyCallback) disconnect_contrdp_ready, task);
+    }
 }
 
 static gboolean
@@ -764,6 +925,7 @@ bearer_process_eif (MMBaseBearer *bearer, MMMtkCcciEif *eif)
     } else if (!eif->up && self->have_if_id && self->if_id == eif->id &&
                mm_base_bearer_get_status (bearer) == MM_BEARER_STATUS_CONNECTED) {
         self->have_if_id = FALSE;
+        self->have_aid = FALSE;
         mm_base_bearer_report_connection_status (bearer, MM_BEARER_CONNECTION_STATUS_DISCONNECTED);
     }
 }
@@ -793,6 +955,7 @@ cgact_query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         g_task_return_int (task, MM_BEARER_CONNECTION_STATUS_CONNECTED);
     } else {
         self->have_if_id = FALSE;
+        self->have_aid = FALSE;
         g_task_return_int (task, MM_BEARER_CONNECTION_STATUS_DISCONNECTED);
     }
     g_object_unref (task);
@@ -938,6 +1101,48 @@ initialization_started_finish (MMBroadbandModem *self, GAsyncResult *res, GError
 }
 
 static MMBearerProperties *
+load_initial_eps_bearer_finish (MMIfaceModem3gpp *self, GAsyncResult *res, GError **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+load_initial_eps_bearer_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+    const gchar *response;
+    g_autofree gchar *apn = NULL;
+
+    response = mm_base_modem_at_command_finish (modem, res, &error);
+    if (!response) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+
+    apn = mm_mtk_ccci_parse_initial_eps_apn (response);
+    if (apn && *apn) {
+        MMBearerProperties *props = mm_bearer_properties_new ();
+
+        mm_bearer_properties_set_apn (props, apn);
+        g_task_return_pointer (task, props, g_object_unref);
+    } else {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND,
+                                 "Initial EPS bearer APN is empty");
+    }
+    g_object_unref (task);
+}
+
+static void
+load_initial_eps_bearer (MMIfaceModem3gpp *iface, GAsyncReadyCallback callback, gpointer user_data)
+{
+    GTask *task = g_task_new (iface, NULL, callback, user_data);
+
+    mm_base_modem_at_command (MM_BASE_MODEM (iface), "+CGCONTRDP", 5, FALSE,
+                              (GAsyncReadyCallback) load_initial_eps_bearer_ready, task);
+}
+
+static MMBearerProperties *
 load_initial_eps_settings_finish (MMIfaceModem3gpp *self, GAsyncResult *res, GError **error)
 {
     return g_task_propagate_pointer (G_TASK (res), error);
@@ -1060,7 +1265,7 @@ cops_mode_query_ready (MMBaseModem  *modem,
     }
     if (response && parse_cops_mode (response, &mode) && mode == 0) {
         mm_obj_msg (self,
-                    "modem already searching in automatic mode (+COPS: 0); skipping redundant +COPS=0");
+                    "modem already in automatic selection mode (+COPS: 0); skipping redundant +COPS=0");
         g_task_return_boolean (task, TRUE);
         g_object_unref (task);
         return;
@@ -1082,40 +1287,36 @@ register_in_network (MMIfaceModem3gpp    *self,
                      gpointer             user_data)
 {
     GTask *task;
-    MMModem3gppRegistrationState reg_state = MM_MODEM_3GPP_REGISTRATION_STATE_UNKNOWN;
 
     task = g_task_new (self, cancellable, callback, user_data);
 
     /*
      * On MT6789 MOLY Gen95, sending AT+COPS=0 while the modem is already in
-     * automatic selection mode (+COPS: 0) and actively searching right after
-     * +CFUN=1 restarts a full-band PLMN scan and blocks the primary AT channel
-     * for ~100s. When automatic registration is requested during SEARCHING,
-     * verify +COPS? first and skip redundant +COPS=0 if already in mode 0.
+     * automatic selection mode (+COPS: 0) — regardless of whether 3GPP state is
+     * SEARCHING, IDLE, or DENIED — restarts a 90-120s blocking full-band PLMN
+     * scan on the single primary AT channel; if ModemManager times out and sends
+     * another command while +COPS=0 is still pending, MOLY ATCI locks up with
+     * permanent +CME ERROR: 57 until modem reboot. Always check +COPS? first and
+     * skip redundant +COPS=0 whenever already in automatic mode 0.
      */
     if (!operator_id) {
-        g_object_get (self,
-                      MM_IFACE_MODEM_3GPP_REGISTRATION_STATE, &reg_state,
-                      NULL);
-        if (reg_state == MM_MODEM_3GPP_REGISTRATION_STATE_SEARCHING) {
-            MMIfacePortAt *port;
-            GError *error = NULL;
+        MMIfacePortAt *port;
+        GError *error = NULL;
 
-            port = mm_base_modem_peek_best_at_port (MM_BASE_MODEM (self), &error);
-            if (port) {
-                mm_base_modem_at_command_full (MM_BASE_MODEM (self),
-                                               port,
-                                               "+COPS?",
-                                               5,
-                                               FALSE,
-                                               FALSE,
-                                               cancellable,
-                                               (GAsyncReadyCallback) cops_mode_query_ready,
-                                               task);
-                return;
-            }
-            g_clear_error (&error);
+        port = mm_base_modem_peek_best_at_port (MM_BASE_MODEM (self), &error);
+        if (port) {
+            mm_base_modem_at_command_full (MM_BASE_MODEM (self),
+                                           port,
+                                           "+COPS?",
+                                           5,
+                                           FALSE,
+                                           FALSE,
+                                           cancellable,
+                                           (GAsyncReadyCallback) cops_mode_query_ready,
+                                           task);
+            return;
         }
+        g_clear_error (&error);
     }
 
     iface_modem_3gpp_parent->register_in_network (
@@ -1131,8 +1332,8 @@ iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
 {
     iface_modem_3gpp_parent = g_type_interface_peek_parent (iface);
 
-    iface->load_initial_eps_bearer = NULL;
-    iface->load_initial_eps_bearer_finish = NULL;
+    iface->load_initial_eps_bearer = load_initial_eps_bearer;
+    iface->load_initial_eps_bearer_finish = load_initial_eps_bearer_finish;
     iface->load_initial_eps_bearer_settings = load_initial_eps_settings;
     iface->load_initial_eps_bearer_settings_finish = load_initial_eps_settings_finish;
     iface->set_initial_eps_bearer_settings = set_initial_eps_settings;
@@ -1386,8 +1587,9 @@ power_up_radio_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
      *   - CS voice: enable CS call, caller ID (+CLIP/+COLP/+CSSN), voice mode
      *     (+CMOD=0), disable auto-answer (ATS0=0). Keep +EAIC=0 so standard
      *     RING/+CLCC/ATD/ATA/ATH work natively with ModemManager voice iface.
-     *   - SMS: enable SMS, PDU mode (+CMGF=0), Phase 2+ (+CSMS=1), direct URC
-     *     routing (+CNMI=1,2,2,1,1), SIM storage (+CPMS="SM","SM","SM").
+     *   - SMS: enable SMS, PDU mode (+CMGF=0), Phase 2+ (+CSMS=1), SIM storage
+     *     (+CPMS="SM","SM","SM"). Leave +CNMI to MMIfaceModemMessaging so CS
+     *     SMS arrives via +CMTI on SM instead of unhandled +CMT.
      * Use optional_at_continue so an unsupported or SIM-busy response on one
      * command never aborts the rest of the sequence.
      */
@@ -1401,7 +1603,6 @@ power_up_radio_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         { "ATS0=0", 5, FALSE, optional_at_continue },
         { "+CMGF=0", 5, FALSE, optional_at_continue },
         { "+CSMS=1", 5, FALSE, optional_at_continue },
-        { "+CNMI=1,2,2,1,1", 5, FALSE, optional_at_continue },
         { "+CPMS=\"SM\",\"SM\",\"SM\"", 5, FALSE, optional_at_continue },
         { NULL }
     };
@@ -1418,18 +1619,125 @@ power_up_radio_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
                                (GAsyncReadyCallback) power_up_voice_sms_ready, task);
 }
 
+typedef struct {
+    MMBaseModemAtCommand commands[12];
+    gchar *ia_cmd;
+} PowerUpIaCtx;
+
 static void
-power_up (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data)
+power_up_ia_ctx_free (PowerUpIaCtx *ctx)
+{
+    g_free (ctx->ia_cmd);
+    g_free (ctx);
+}
+
+static void
+power_up_enable_radio (MMBaseModem *modem, GTask *task)
 {
     static const MMBaseModemAtCommand commands[] = {
         { "+EFUN=1", 30, FALSE, mm_base_modem_response_processor_no_result_continue },
         { "+CFUN=1", 30, FALSE, mm_base_modem_response_processor_no_result_continue },
         { NULL }
     };
+
+    mm_base_modem_at_sequence (modem, commands, NULL, NULL,
+                               (GAsyncReadyCallback) power_up_radio_ready, task);
+}
+
+static void
+power_up_ia_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    g_autoptr(GError) error = NULL;
+
+    mm_base_modem_at_sequence_finish (modem, res, NULL, &error);
+    if (error)
+        mm_obj_warn (modem, "pre-RF IA/APN init incomplete: %s", error->message);
+    power_up_enable_radio (modem, task);
+}
+
+static void
+power_up_cfun_query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (modem);
+    g_autoptr(GError) error = NULL;
+    const gchar *response;
+    guint state = 0;
+
+    response = mm_base_modem_at_command_finish (modem, res, &error);
+    if (response && mm_3gpp_parse_cfun_query_response (response, &state, NULL) && state == 1) {
+        /* Modem radio is already online; skip +EIAAPN to avoid a spurious +CGEV: ME DETACH. */
+        power_up_enable_radio (modem, task);
+        return;
+    }
+
+    /*
+     * Stock MT6789 nvdata (NVRAM/NVD_DATA/D2A0_001) caches the previous SIM's
+     * ICCID and Initial Attach APN (mounted read-only on Linux). When a
+     * different SIM is cold-booted, MOLY fails LTE attach (searching -> denied)
+     * until the AP initializes MTK 4G data mode and sets an Initial Attach APN
+     * before RF power-up. Configure empty "" IA APN (3GPP TS 24.301 network-
+     * assigned default APN) or the user's explicit initial_eps_settings while
+     * RF is still off (CFUN=4).
+     */
+    {
+        static const MMBaseModemAtCommand base_cmds[] = {
+            { "+EGTYPE=4", 10, FALSE, optional_at_continue },
+            { "+EAPNLOCK=1", 10, FALSE, optional_at_continue },
+            { "+EAPNSET", 10, FALSE, optional_at_continue },
+            { "+EAPNSET=\"ims\",1,\"\",\"\"", 10, FALSE, optional_at_continue },
+            { "+EAPNSET=\"ims\",2,\"type=ims;protocol=IPV4V6;roaming_protocol=IPV4V6;authtype=0;carrier_enabled=1;max_conns=0;max_conns_time=0;wait_time=0;bearer_bitmask=0;inactive_timer=0\"",
+              10, FALSE, optional_at_continue },
+            { "+EAPNLOCK=0", 10, FALSE, optional_at_continue },
+            { "+ECNCFG=1,,,1,1,1", 10, FALSE, optional_at_continue },
+            { NULL, 10, FALSE, optional_at_continue },
+            { "+EIAREG=1", 10, FALSE, optional_at_continue },
+            { "+EDALLOW=1", 10, FALSE, optional_at_continue },
+            { NULL }
+        };
+        PowerUpIaCtx *ctx = g_new0 (PowerUpIaCtx, 1);
+        const gchar *apn = "";
+        const gchar *user = "";
+        const gchar *pwd = "";
+        const gchar *proto = "IPV4V6";
+        guint authtype = 0;
+
+        if (self->initial_eps_settings) {
+            const gchar *cfg_apn = mm_bearer_properties_get_apn (self->initial_eps_settings);
+            const gchar *cfg_user = mm_bearer_properties_get_user (self->initial_eps_settings);
+            const gchar *cfg_pwd = mm_bearer_properties_get_password (self->initial_eps_settings);
+
+            if (cfg_apn && mm_mtk_ccci_valid_apn (cfg_apn))
+                apn = cfg_apn;
+            if (cfg_user && mm_mtk_ccci_valid_cred (cfg_user))
+                user = cfg_user;
+            if (cfg_pwd && mm_mtk_ccci_valid_cred (cfg_pwd))
+                pwd = cfg_pwd;
+            proto = mtk_ip_protocol (mm_bearer_properties_get_ip_type (self->initial_eps_settings));
+            authtype = mtk_auth_type (user, pwd,
+                                      mm_bearer_properties_get_allowed_auth (self->initial_eps_settings));
+        }
+
+        G_STATIC_ASSERT (G_N_ELEMENTS (base_cmds) <= G_N_ELEMENTS (ctx->commands));
+        memcpy (ctx->commands, base_cmds, sizeof (base_cmds));
+        ctx->ia_cmd = g_strdup_printf ("+EIAAPN=\"%s\",0,\"%s\",\"%s\",%u,\"%s\",\"%s\"",
+                                       apn, proto, proto, authtype, user, pwd);
+        ctx->commands[7].command = ctx->ia_cmd;
+        g_task_set_task_data (task, ctx, (GDestroyNotify) power_up_ia_ctx_free);
+
+        mm_obj_msg (modem, "initializing MTK pre-RF LTE attach (IA APN='%s', proto=%s)",
+                    apn, proto);
+        mm_base_modem_at_sequence (modem, ctx->commands, NULL, NULL,
+                                   (GAsyncReadyCallback) power_up_ia_ready, task);
+    }
+}
+
+static void
+power_up (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data)
+{
     GTask *task = g_task_new (self, NULL, callback, user_data);
 
-    mm_base_modem_at_sequence (MM_BASE_MODEM (self), commands, NULL, NULL,
-                               (GAsyncReadyCallback) power_up_radio_ready, task);
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CFUN?", 5, FALSE,
+                              (GAsyncReadyCallback) power_up_cfun_query_ready, task);
 }
 
 static gboolean

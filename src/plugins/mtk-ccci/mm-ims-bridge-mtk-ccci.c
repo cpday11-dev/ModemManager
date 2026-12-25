@@ -33,8 +33,10 @@
 
 #include "mm-ims-bridge-mtk-ccci.h"
 #include "mm-base-modem-at.h"
+#include "mm-base-sim.h"
 #include "mm-bind.h"
 #include "mm-broadband-modem.h"
+#include "mm-iface-modem.h"
 #include "mm-iface-modem-messaging.h"
 #include "mm-iface-modem-voice.h"
 #include "mm-modem-helpers.h"
@@ -741,6 +743,52 @@ parent_send_ready (MMBaseSms *self, GAsyncResult *res, GTask *task)
     g_object_unref (task);
 }
 
+static gboolean
+is_cn_domestic_shortcode (const gchar *local)
+{
+    gsize len, i;
+
+    if (!local || !*local)
+        return FALSE;
+    len = strlen (local);
+    for (i = 0; i < len; i++) {
+        if (!g_ascii_isdigit (local[i]))
+            return FALSE;
+    }
+    /* Standard 11-digit mainland CN mobile (1[3-9]xxxxxxxxx): keep +86 */
+    if (len == 11 && local[0] == '1' && local[1] >= '3' && local[1] <= '9')
+        return FALSE;
+    /* Area-code landline (0...): keep +86 */
+    if (local[0] == '0')
+        return FALSE;
+    /* Service / carrier / bank / SP short codes (10086, 10010, 95588, 12306, 106...) */
+    return len >= 3 && len <= 20;
+}
+
+static void
+normalize_cn_shortcode_parts (MMBaseModem *modem, MMBaseSms *sms)
+{
+    g_autoptr(MMBaseSim) sim = NULL;
+    const gchar *imsi = NULL;
+    GList *l;
+
+    g_object_get (modem, MM_IFACE_MODEM_SIM, &sim, NULL);
+    if (sim)
+        imsi = mm_gdbus_sim_get_imsi (MM_GDBUS_SIM (sim));
+    if (!imsi || !g_str_has_prefix (imsi, "460"))
+        return;
+
+    for (l = mm_base_sms_get_parts (sms); l; l = g_list_next (l)) {
+        MMSmsPart *part = (MMSmsPart *) l->data;
+        const gchar *num = mm_sms_part_get_number (part);
+
+        if (num && g_str_has_prefix (num, "+86") && is_cn_domestic_shortcode (num + 3)) {
+            mm_obj_msg (modem, "normalizing CN short code destination '%s' -> '%s'", num, num + 3);
+            mm_sms_part_set_number (part, num + 3);
+        }
+    }
+}
+
 static void
 sms_send (MMBaseSms *self, GAsyncReadyCallback callback, gpointer user_data)
 {
@@ -749,6 +797,7 @@ sms_send (MMBaseSms *self, GAsyncReadyCallback callback, gpointer user_data)
 
     ctx->modem = g_object_ref (MM_SMS_MTK_IMS (self)->modem);
     g_task_set_task_data (task, ctx, (GDestroyNotify) send_ctx_free);
+    normalize_cn_shortcode_parts (ctx->modem, self);
     if (!bridge_can_send (bridge_of (ctx->modem))) {
         MM_BASE_SMS_CLASS (mm_sms_mtk_ims_parent_class)->send (
             self, (GAsyncReadyCallback) parent_send_ready, task);

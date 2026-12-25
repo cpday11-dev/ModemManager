@@ -213,6 +213,206 @@ mm_mtk_ccci_parse_dns (const gchar *response, const gchar *apn,
     return NULL;
 }
 
+static gboolean
+is_special_non_default_apn (const gchar *reported_apn)
+{
+    if (!reported_apn || !*reported_apn)
+        return FALSE;
+    return !g_ascii_strcasecmp (reported_apn, "ims") ||
+           !g_ascii_strncasecmp (reported_apn, "ims.", 4) ||
+           !g_ascii_strcasecmp (reported_apn, "sos") ||
+           !g_ascii_strncasecmp (reported_apn, "sos.", 4) ||
+           !g_ascii_strcasecmp (reported_apn, "emergency") ||
+           !g_ascii_strncasecmp (reported_apn, "emergency.", 10);
+}
+
+static gboolean
+contrdp_local_matches (const gchar *reported_local, const gchar *address)
+{
+    if (!reported_local || !*reported_local || !address || !*address)
+        return FALSE;
+
+    if (valid_ipv4 (address)) {
+        g_auto(GStrv) octets = g_strsplit (reported_local, ".", -1);
+        g_autofree gchar *local = NULL;
+
+        if (g_strv_length (octets) != 4 && g_strv_length (octets) != 8)
+            return FALSE;
+        local = g_strdup_printf ("%s.%s.%s.%s", octets[0], octets[1], octets[2], octets[3]);
+        return g_str_equal (local, address);
+    }
+
+    if (valid_ipv6 (address)) {
+        g_autofree gchar *want = normalize_ipv6 (address);
+        g_autofree gchar *got = normalize_ipv6 (reported_local);
+
+        return want && got && g_str_equal (want, got);
+    }
+
+    return FALSE;
+}
+
+/*
+ * Extract the active PDN context ID (AID) from a +CGCONTRDP response.
+ * Priority:
+ *   1. Exact local IP match against @address (if provided).
+ *   2. Matching @apn with CID > 0, else matching @apn with CID 0.
+ *   3. When @apn is NULL, any non-IMS/non-emergency PDN with CID > 0, else CID 0.
+ */
+gboolean
+mm_mtk_ccci_parse_contrdp_cid (const gchar *response, const gchar *apn,
+                               const gchar *address, guint *out_cid)
+{
+    g_auto(GStrv) lines = NULL;
+    gboolean found_apn_nonzero = FALSE;
+    guint apn_nonzero_cid = 0;
+    gboolean found_apn_zero = FALSE;
+    gboolean found_any_nonzero = FALSE;
+    guint any_nonzero_cid = 0;
+    gboolean found_any_zero = FALSE;
+    guint i;
+
+    if (!response)
+        return FALSE;
+
+    lines = g_strsplit_set (response, "\r\n", -1);
+    for (i = 0; lines[i]; i++) {
+        g_auto(GStrv) fields = NULL;
+        const gchar *tag = strstr (lines[i], "+CGCONTRDP:");
+        const gchar *reported_apn;
+        const gchar *reported_local;
+        gchar *end = NULL;
+        guint64 cid;
+
+        if (!tag)
+            continue;
+        fields = g_strsplit (tag + strlen ("+CGCONTRDP:"), ",", -1);
+        if (g_strv_length (fields) < 3)
+            continue;
+        cid = g_ascii_strtoull (g_strstrip (fields[0]), &end, 10);
+        if (*end || !*fields[0] || cid > 31)
+            continue;
+        reported_apn = unquote (fields[2]);
+        reported_local = (g_strv_length (fields) >= 4) ? unquote (fields[3]) : "";
+
+        if (address && *address && contrdp_local_matches (reported_local, address)) {
+            if (!apn || !*apn || apn_matches (reported_apn, apn)) {
+                if (out_cid)
+                    *out_cid = (guint) cid;
+                return TRUE;
+            }
+        }
+
+        if (apn && *apn) {
+            if (!apn_matches (reported_apn, apn))
+                continue;
+            if (cid > 0 && !found_apn_nonzero) {
+                found_apn_nonzero = TRUE;
+                apn_nonzero_cid = (guint) cid;
+            } else if (cid == 0) {
+                found_apn_zero = TRUE;
+            }
+            continue;
+        }
+
+        if (is_special_non_default_apn (reported_apn))
+            continue;
+        if (cid > 0 && !found_any_nonzero) {
+            found_any_nonzero = TRUE;
+            any_nonzero_cid = (guint) cid;
+        } else if (cid == 0) {
+            found_any_zero = TRUE;
+        }
+    }
+
+    if (apn && *apn) {
+        if (found_apn_nonzero) {
+            if (out_cid)
+                *out_cid = apn_nonzero_cid;
+            return TRUE;
+        }
+        if (found_apn_zero) {
+            if (out_cid)
+                *out_cid = 0;
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    if (found_any_nonzero) {
+        if (out_cid)
+            *out_cid = any_nonzero_cid;
+        return TRUE;
+    }
+    if (found_any_zero) {
+        if (out_cid)
+            *out_cid = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * Extract the network-assigned initial/default EPS bearer APN from an
+ * unfiltered +CGCONTRDP response (MOLY rejects +CGCONTRDP=0 once the bearer
+ * moves to another CID). Skips ims/sos/emergency, prefers cid 0 or EBI 5,
+ * and strips the 3GPP TS 23.003 .mncXXX.mccYYY.gprs operator suffix.
+ */
+gchar *
+mm_mtk_ccci_parse_initial_eps_apn (const gchar *response)
+{
+    g_auto(GStrv) lines = NULL;
+    g_autofree gchar *fallback = NULL;
+    const gchar *chosen = NULL;
+    guint i;
+
+    if (!response)
+        return NULL;
+
+    lines = g_strsplit_set (response, "\r\n", -1);
+    for (i = 0; lines[i]; i++) {
+        g_auto(GStrv) fields = NULL;
+        const gchar *tag = strstr (lines[i], "+CGCONTRDP:");
+        const gchar *reported_apn;
+        gchar *end1 = NULL, *end2 = NULL;
+        guint64 cid, ebi;
+
+        if (!tag)
+            continue;
+        fields = g_strsplit (tag + strlen ("+CGCONTRDP:"), ",", -1);
+        if (g_strv_length (fields) < 3)
+            continue;
+        cid = g_ascii_strtoull (g_strstrip (fields[0]), &end1, 10);
+        ebi = g_ascii_strtoull (g_strstrip (fields[1]), &end2, 10);
+        if (*end1 || !*fields[0] || *end2 || !*fields[1])
+            continue;
+        reported_apn = unquote (fields[2]);
+        if (!reported_apn || !*reported_apn || is_special_non_default_apn (reported_apn))
+            continue;
+        if (cid == 0 || ebi == 5) {
+            chosen = reported_apn;
+            break;
+        }
+        if (!fallback)
+            fallback = g_strdup (reported_apn);
+    }
+
+    if (!chosen)
+        chosen = fallback;
+    if (!chosen || !*chosen)
+        return NULL;
+
+    {
+        g_autoptr(GRegex) suffix_re = g_regex_new ("\\.mnc[0-9]{2,3}\\.mcc[0-9]{3}\\.gprs$",
+                                                   G_REGEX_CASELESS, 0, NULL);
+        g_autofree gchar *stripped = suffix_re
+            ? g_regex_replace_literal (suffix_re, chosen, -1, 0, "", 0, NULL)
+            : g_strdup (chosen);
+
+        return g_ascii_strdown (stripped ? stripped : chosen, -1);
+    }
+}
+
 gboolean
 mm_mtk_ccci_parse_cgact (const gchar *response, guint *active_count)
 {

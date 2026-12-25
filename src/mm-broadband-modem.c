@@ -7336,17 +7336,11 @@ modem_messaging_set_default_storage (MMIfaceModemMessaging *_self,
     gchar *mem_str;
     GTask *task;
 
-    /* We provide the current sms storage for mem1 if not UNKNOWN */
-    if (self->priv->current_sms_mem1_storage == MM_SMS_STORAGE_UNKNOWN) {
-        g_task_report_new_error (self,
-                                 callback,
-                                 user_data,
-                                 modem_messaging_set_default_storage,
-                                 MM_CORE_ERROR,
-                                 MM_CORE_ERROR_INVALID_ARGS,
-                                 "Cannot set default storage when current mem1 storage is unknown");
-        return;
-    }
+    /* We provide the current sms storage for mem1 if not UNKNOWN; if initial
+     * +CPMS? failed before SIM SMS initialization completed, initialize mem1
+     * alongside mem2/mem3 from the requested default storage. */
+    if (self->priv->current_sms_mem1_storage == MM_SMS_STORAGE_UNKNOWN)
+        self->priv->current_sms_mem1_storage = storage;
 
     /* Set defaults as current */
     self->priv->current_sms_mem2_storage = storage;
