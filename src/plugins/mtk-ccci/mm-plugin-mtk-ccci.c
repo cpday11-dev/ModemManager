@@ -1606,6 +1606,7 @@ power_up_radio_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
      * command never aborts the rest of the sequence.
      */
     static const MMBaseModemAtCommand post_commands[] = {
+        { "+CEMODE=2", 10, FALSE, optional_at_continue },
         { "+ECFGSET=\"disable_cs_call\",\"0\"", 5, FALSE, optional_at_continue },
         { "+ECFGSET=\"disable_sms\",\"0\"", 5, FALSE, optional_at_continue },
         { "+EAIC=0", 5, FALSE, optional_at_continue },
@@ -1633,7 +1634,7 @@ power_up_radio_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 }
 
 typedef struct {
-    MMBaseModemAtCommand commands[12];
+    MMBaseModemAtCommand commands[13];
     gchar *ia_cmd;
 } PowerUpIaCtx;
 
@@ -1693,6 +1694,13 @@ power_up_run_pre_rf_ia (MMBaseModem *modem, GTask *task)
         { "+ECNCFG=1,,,1,1,1", 10, FALSE, optional_at_continue },
         { NULL, 10, FALSE, optional_at_continue },
         { "+EIAREG=1", 10, FALSE, optional_at_continue },
+        /*
+         * 3GPP TS 24.301 CS/PS mode 2 (data-centric): keeps both EPS (4G LTE)
+         * and CS (CSFB) attached while preventing MOLY from detaching E-UTRA
+         * after ~150s when host mtk-imsd owns SIP/VoLTE registration and MOLY's
+         * internal Android IMC remains unregistered (+CIREGU: 0).
+         */
+        { "+CEMODE=2", 10, FALSE, optional_at_continue },
         { "+EDALLOW=1", 10, FALSE, optional_at_continue },
         { NULL }
     };
@@ -2261,17 +2269,22 @@ setup_ports (MMBroadbandModem *self)
     MMPortSerialAt *primary;
     g_autoptr(GRegex) regex = NULL;
     g_autoptr(GRegex) ims_regex = NULL;
+    g_autoptr(GRegex) ignore_regex = NULL;
 
     MM_BROADBAND_MODEM_CLASS (mm_broadband_modem_mtk_ccci_parent_class)->setup_ports (self);
     primary = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
     regex = g_regex_new ("\\r\\n\\+EIF:[^\\r\\n]*\\r\\n", G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     ims_regex = g_regex_new ("\\r\\n\\+(?:CIREGU|EIMSPDN|EIMSPDIS|EIMS|CGEV):[^\\r\\n]*\\r\\n",
                              G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    /* Strip MTK unsolicited status URCs that otherwise contaminate +CEMODE? / AT replies. */
+    ignore_regex = g_regex_new ("\\r\\n\\+(?:ECEVDP|EWIFIPDNACT|EIMCFLAG):[^\\r\\n]*\\r\\n",
+                                G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     if (primary) {
         mm_port_serial_at_add_unsolicited_msg_handler (primary, regex,
                                                        (MMPortSerialAtUnsolicitedMsgFn) eif_received, self, NULL);
         mm_port_serial_at_add_unsolicited_msg_handler (primary, ims_regex,
                                                        (MMPortSerialAtUnsolicitedMsgFn) ims_urc_received, self, NULL);
+        mm_port_serial_at_add_unsolicited_msg_handler (primary, ignore_regex, NULL, NULL, NULL);
     }
 }
 
