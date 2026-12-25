@@ -36,7 +36,11 @@
 G_DECLARE_FINAL_TYPE (MMBroadbandModemMtkCcci, mm_broadband_modem_mtk_ccci,
                       MM, BROADBAND_MODEM_MTK_CCCI, MMBroadbandModem)
 
-static GList *mtk_ccci_modems = NULL;
+static GList    *mtk_ccci_modems = NULL;
+static gboolean  mtk_ccci_cfun4_in_progress = FALSE;
+static GList    *mtk_ccci_cfun4_waiters = NULL;
+static gboolean  mtk_ccci_efun_in_progress = FALSE;
+static GQueue    mtk_ccci_efun_queue = G_QUEUE_INIT;
 
 static guint                    mtk_ccci_compute_efun_mask (void);
 static gboolean                 mtk_ccci_any_peer_radio_wanted (MMBroadbandModemMtkCcci *self);
@@ -259,6 +263,7 @@ typedef enum {
 
 typedef struct {
     MMBaseModem *modem;
+    MMBaseModem *eif_rx_modem;
     MMBroadbandModemMtkCcci *peer_modem;
     MMPortSerialAt *primary;
     ConnectStep step;
@@ -296,6 +301,7 @@ connect_context_free (ConnectContext *ctx)
 {
     g_assert (!ctx->wait_id);
     g_clear_object (&ctx->modem);
+    g_clear_object (&ctx->eif_rx_modem);
     g_clear_object (&ctx->peer_modem);
     g_clear_object (&ctx->primary);
     g_clear_object (&ctx->ip_config);
@@ -784,10 +790,21 @@ connect_step (GTask *task)
         connect_step (task);
         return;
     }
-    case CONNECT_ACK_EIF:
+    case CONNECT_ACK_EIF: {
+        MMBaseModem *ack_modem = ctx->eif_rx_modem ? ctx->eif_rx_modem : ctx->modem;
+        MMPortSerialAt *ack_port = mm_base_modem_peek_port_primary (ack_modem);
+
         command = g_strdup_printf ("+EIF=%u,\"ifst\",\"up\",%u",
                                    ctx->eif_id, ctx->eif_addr_type ? ctx->eif_addr_type : 3);
+        if (ack_port && ack_modem != ctx->modem) {
+            mm_obj_dbg (self, "acknowledging EIF %u on receiving modem AT channel", ctx->eif_id);
+            mm_base_modem_at_command_full (ack_modem, MM_IFACE_PORT_AT (ack_port),
+                                           command, 10, FALSE, FALSE, NULL,
+                                           (GAsyncReadyCallback) connect_command_ready, task);
+            return;
+        }
         break;
+    }
     case CONNECT_DNS:
         command = g_strdup ("+CGCONTRDP");
         break;
@@ -979,10 +996,16 @@ disconnect_3gpp_finish (MMBroadbandBearer *self, GAsyncResult *res, GError **err
     return g_task_propagate_boolean (G_TASK (res), error);
 }
 
+typedef struct {
+    MMMtkCcciEif eif;
+    MMBaseModem *rx_modem;
+} EifDispatch;
+
 static void
-bearer_process_eif (MMBaseBearer *bearer, MMMtkCcciEif *eif)
+bearer_process_eif (MMBaseBearer *bearer, EifDispatch *disp)
 {
     MMBearerMtkCcci *self = MM_BEARER_MTK_CCCI (bearer);
+    const MMMtkCcciEif *eif = &disp->eif;
 
     if (self->pending) {
         ConnectContext *ctx = g_task_get_task_data (self->pending);
@@ -990,7 +1013,14 @@ bearer_process_eif (MMBaseBearer *bearer, MMMtkCcciEif *eif)
         if (ctx->error || !ctx->activated)
             return;
         if (eif->up) {
+            /*
+             * Ignore an ifup belonging to a different EIF ID once we already
+             * captured our PDN's EIF ID (e.g. a concurrent IMS PDN activation).
+             */
+            if ((ctx->have_eif_v4 || ctx->have_eif_v6) && ctx->eif_id != eif->id)
+                return;
             ctx->eif_id = eif->id;
+            g_set_object (&ctx->eif_rx_modem, disp->rx_modem);
             if (eif->is_ipv6) {
                 ctx->eif_v6 = *eif;
                 ctx->have_eif_v6 = TRUE;
@@ -1353,6 +1383,19 @@ struct _MMBroadbandModemMtkCcci {
     gint64 last_rf_recovery_us;
 };
 
+static gboolean
+mtk_ccci_modem_is_radio_active (MMBroadbandModemMtkCcci *m)
+{
+    MMModemState st = MM_MODEM_STATE_UNKNOWN;
+
+    if (m->powering_down)
+        return FALSE;
+    if (m->radio_wanted)
+        return TRUE;
+    g_object_get (m, MM_IFACE_MODEM_STATE, &st, NULL);
+    return st >= MM_MODEM_STATE_ENABLED;
+}
+
 static guint
 mtk_ccci_compute_efun_mask (void)
 {
@@ -1362,7 +1405,7 @@ mtk_ccci_compute_efun_mask (void)
     for (l = mtk_ccci_modems; l; l = g_list_next (l)) {
         MMBroadbandModemMtkCcci *m = MM_BROADBAND_MODEM_MTK_CCCI (l->data);
 
-        if (m->radio_wanted && m->sim_slot >= 1 && m->sim_slot <= 2)
+        if (mtk_ccci_modem_is_radio_active (m) && m->sim_slot >= 1 && m->sim_slot <= 2)
             mask |= (1U << (m->sim_slot - 1U));
     }
     return mask;
@@ -1376,7 +1419,7 @@ mtk_ccci_any_peer_radio_wanted (MMBroadbandModemMtkCcci *self)
     for (l = mtk_ccci_modems; l; l = g_list_next (l)) {
         MMBroadbandModemMtkCcci *m = MM_BROADBAND_MODEM_MTK_CCCI (l->data);
 
-        if (m != self && m->radio_wanted)
+        if (m != self && mtk_ccci_modem_is_radio_active (m))
             return TRUE;
     }
     return FALSE;
@@ -1453,14 +1496,29 @@ static void
 initialize_sim_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
     GError *error = NULL;
+    GList *waiters;
+    GList *l;
 
     mm_base_modem_at_command_finish (modem, res, &error);
+    if (error && mtk_ccci_any_peer_radio_wanted (MM_BROADBAND_MODEM_MTK_CCCI (modem))) {
+        mm_obj_warn (modem, "ignoring +CFUN=4 failure while peer SIM radio is active: %s",
+                     error->message);
+        g_clear_error (&error);
+    }
+
+    mtk_ccci_cfun4_in_progress = FALSE;
+    waiters = g_steal_pointer (&mtk_ccci_cfun4_waiters);
     initialization_complete (task, error);
+
+    for (l = waiters; l; l = g_list_next (l))
+        initialization_complete (G_TASK (l->data), NULL);
+    g_list_free (waiters);
 }
 
 static void
 initial_power_state_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
+    MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (modem);
     GError *error = NULL;
     const gchar *response;
     guint state;
@@ -1470,8 +1528,19 @@ initial_power_state_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
         initialization_complete (task, error);
         return;
     }
-    if (state == 0 && !mtk_ccci_any_peer_radio_wanted (MM_BROADBAND_MODEM_MTK_CCCI (modem))) {
+    if (state == 1) {
+        self->radio_wanted = TRUE;
+        initialization_complete (task, NULL);
+        return;
+    }
+    if (state == 0 && !mtk_ccci_any_peer_radio_wanted (self)) {
+        if (mtk_ccci_cfun4_in_progress) {
+            mm_obj_dbg (modem, "waiting for peer SIM +CFUN=4 initialization to complete");
+            mtk_ccci_cfun4_waiters = g_list_append (mtk_ccci_cfun4_waiters, task);
+            return;
+        }
         /* Cold MOLY boots with SIM powered down; CFUN=4 powers SIM without RF TX. */
+        mtk_ccci_cfun4_in_progress = TRUE;
         mm_base_modem_at_command (modem, "+CFUN=4", 30, FALSE,
                                   (GAsyncReadyCallback) initialize_sim_ready, task);
         return;
@@ -2023,6 +2092,19 @@ power_up_voice_sms_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     g_object_unref (task);
 }
 
+typedef enum {
+    EFUN_OP_POWER_UP,
+    EFUN_OP_POWER_DOWN,
+} EfunOpType;
+
+typedef struct {
+    EfunOpType               type;
+    MMBroadbandModemMtkCcci *modem;
+    GTask                   *task;
+} EfunOp;
+
+static void mtk_ccci_efun_run_next (void);
+
 static void
 power_up_radio_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
 {
@@ -2054,8 +2136,12 @@ power_up_radio_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
     };
     GError *error = NULL;
 
+    mtk_ccci_efun_in_progress = FALSE;
     mm_base_modem_at_sequence_finish (modem, res, NULL, &error);
+    mtk_ccci_efun_run_next ();
+
     if (error) {
+        MM_BROADBAND_MODEM_MTK_CCCI (modem)->radio_wanted = FALSE;
         g_task_return_error (task, error);
         g_object_unref (task);
         return;
@@ -2090,33 +2176,94 @@ power_up_radio_ctx_free (PowerUpRadioCtx *ctx)
 }
 
 static void
+power_down_cmd_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task)
+{
+    GError *error = NULL;
+
+    mtk_ccci_efun_in_progress = FALSE;
+    if (!mm_base_modem_at_command_finish (modem, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+    mtk_ccci_efun_run_next ();
+}
+
+static void
+mtk_ccci_efun_run_next (void)
+{
+    EfunOp *op;
+
+    if (mtk_ccci_efun_in_progress)
+        return;
+    op = g_queue_pop_head (&mtk_ccci_efun_queue);
+    if (!op)
+        return;
+
+    mtk_ccci_efun_in_progress = TRUE;
+    if (op->type == EFUN_OP_POWER_UP) {
+        MMBroadbandModemMtkCcci *self = op->modem;
+        PowerUpRadioCtx *ctx = g_new0 (PowerUpRadioCtx, 1);
+        guint mask = mtk_ccci_compute_efun_mask ();
+
+        if (!mask)
+            mask = (self->sim_slot >= 1 && self->sim_slot <= 2) ? (1U << (self->sim_slot - 1U)) : 1U;
+
+        ctx->efun_cmd = g_strdup_printf ("+EFUN=%u", mask);
+        ctx->commands[0].command = ctx->efun_cmd;
+        ctx->commands[0].timeout = 30;
+        ctx->commands[0].allow_cached = FALSE;
+        ctx->commands[0].response_processor = mm_base_modem_response_processor_no_result_continue;
+        ctx->commands[1].command = "+CFUN=1";
+        ctx->commands[1].timeout = 30;
+        ctx->commands[1].allow_cached = FALSE;
+        ctx->commands[1].response_processor = mm_base_modem_response_processor_no_result_continue;
+        ctx->commands[2].command = NULL;
+
+        g_task_set_task_data (op->task, ctx, (GDestroyNotify) power_up_radio_ctx_free);
+        mm_obj_msg (self, "enabling radio on SIM%u (+EFUN=%u, +CFUN=1)",
+                    self->sim_slot ? self->sim_slot : 1U, mask);
+        mm_base_modem_at_sequence (MM_BASE_MODEM (self), ctx->commands, NULL, NULL,
+                                   (GAsyncReadyCallback) power_up_radio_ready, op->task);
+    } else {
+        MMBroadbandModemMtkCcci *self = op->modem;
+        guint remaining_mask = mtk_ccci_compute_efun_mask ();
+
+        if (remaining_mask > 0) {
+            g_autofree gchar *cmd = g_strdup_printf ("+EFUN=%u", remaining_mask);
+
+            mm_obj_msg (self, "powering down SIM%u radio only (+EFUN=%u; peer SIM remains active)",
+                        self->sim_slot ? self->sim_slot : 1U, remaining_mask);
+            mm_base_modem_at_command (MM_BASE_MODEM (self), cmd, 30, FALSE,
+                                      (GAsyncReadyCallback) power_down_cmd_ready, op->task);
+        } else {
+            mm_base_modem_at_command (MM_BASE_MODEM (self), "+CFUN=4", 30, FALSE,
+                                      (GAsyncReadyCallback) power_down_cmd_ready, op->task);
+        }
+    }
+    g_object_unref (op->modem);
+    g_free (op);
+}
+
+static void
+mtk_ccci_efun_enqueue (EfunOpType type, MMBroadbandModemMtkCcci *modem, GTask *task)
+{
+    EfunOp *op = g_new0 (EfunOp, 1);
+
+    op->type = type;
+    op->modem = g_object_ref (modem);
+    op->task = task;
+    g_queue_push_tail (&mtk_ccci_efun_queue, op);
+    mtk_ccci_efun_run_next ();
+}
+
+static void
 power_up_enable_radio (MMBaseModem *modem, GTask *task)
 {
     MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (modem);
-    PowerUpRadioCtx *ctx = g_new0 (PowerUpRadioCtx, 1);
-    guint mask;
 
     self->radio_wanted = TRUE;
-    mask = mtk_ccci_compute_efun_mask ();
-    if (!mask)
-        mask = (self->sim_slot >= 1 && self->sim_slot <= 2) ? (1U << (self->sim_slot - 1U)) : 1U;
-
-    ctx->efun_cmd = g_strdup_printf ("+EFUN=%u", mask);
-    ctx->commands[0].command = ctx->efun_cmd;
-    ctx->commands[0].timeout = 30;
-    ctx->commands[0].allow_cached = FALSE;
-    ctx->commands[0].response_processor = mm_base_modem_response_processor_no_result_continue;
-    ctx->commands[1].command = "+CFUN=1";
-    ctx->commands[1].timeout = 30;
-    ctx->commands[1].allow_cached = FALSE;
-    ctx->commands[1].response_processor = mm_base_modem_response_processor_no_result_continue;
-    ctx->commands[2].command = NULL;
-
-    g_task_set_task_data (task, ctx, (GDestroyNotify) power_up_radio_ctx_free);
-    mm_obj_msg (modem, "enabling radio on SIM%u (+EFUN=%u, +CFUN=1)",
-                self->sim_slot ? self->sim_slot : 1U, mask);
-    mm_base_modem_at_sequence (modem, ctx->commands, NULL, NULL,
-                               (GAsyncReadyCallback) power_up_radio_ready, task);
+    mtk_ccci_efun_enqueue (EFUN_OP_POWER_UP, self, task);
 }
 
 static void
@@ -2248,7 +2395,7 @@ static void
 power_down (MMIfaceModem *iface, GAsyncReadyCallback callback, gpointer user_data)
 {
     MMBroadbandModemMtkCcci *self = MM_BROADBAND_MODEM_MTK_CCCI (iface);
-    guint remaining_mask;
+    GTask *task = g_task_new (self, NULL, callback, user_data);
 
     self->powering_down = TRUE;
     self->radio_wanted = FALSE;
@@ -2260,17 +2407,7 @@ power_down (MMIfaceModem *iface, GAsyncReadyCallback callback, gpointer user_dat
         self->rf_recovery_in_progress = FALSE;
     }
 
-    remaining_mask = mtk_ccci_compute_efun_mask ();
-    if (remaining_mask > 0) {
-        g_autofree gchar *cmd = g_strdup_printf ("+EFUN=%u", remaining_mask);
-
-        mm_obj_msg (self, "powering down SIM%u radio only (+EFUN=%u; peer SIM remains active)",
-                    self->sim_slot ? self->sim_slot : 1U, remaining_mask);
-        mm_base_modem_at_command (MM_BASE_MODEM (self), cmd, 30, FALSE, callback, user_data);
-        return;
-    }
-
-    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CFUN=4", 30, FALSE, callback, user_data);
+    mtk_ccci_efun_enqueue (EFUN_OP_POWER_DOWN, self, task);
 }
 
 static void
@@ -2523,7 +2660,7 @@ modem_state_or_reg_changed (MMBroadbandModemMtkCcci *self,
 static gboolean
 power_down_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
 {
-    return !!mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error);
+    return g_task_propagate_boolean (G_TASK (res), error);
 }
 
 static void
@@ -2731,15 +2868,33 @@ static void
 eif_received (MMPortSerialAt *port, GMatchInfo *match, MMBroadbandModem *self)
 {
     g_autofree gchar *line = g_match_info_fetch (match, 0);
-    g_autoptr(MMBearerList) list = NULL;
-    MMMtkCcciEif eif;
+    EifDispatch disp;
+    gboolean parsed;
+    GList *l;
 
-    mm_mtk_ccci_ims_bridge_urc (MM_BROADBAND_MODEM_MTK_CCCI (self)->ims_bridge, line);
-    if (!mm_mtk_ccci_parse_eif (line, &eif))
-        return;
-    g_object_get (self, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
-    if (list)
-        mm_bearer_list_foreach (list, (MMBearerListForeachFunc) bearer_process_eif, &eif);
+    /*
+     * On MT6789 MOLY DSDS, the modem delivers +EIF indications for BOTH SIM1
+     * and SIM2 PDNs on SIM1's primary AT channel (DLCI 3). Fan out every +EIF
+     * line across all active mtk-ccci modems (IMS bridges and bearer lists) so
+     * SIM2 data and IMS PDNs receive their +EIF events and ACK on the exact AT
+     * channel that emitted them.
+     */
+    parsed = mm_mtk_ccci_parse_eif (line, &disp.eif);
+    disp.rx_modem = MM_BASE_MODEM (self);
+
+    for (l = mtk_ccci_modems; l; l = g_list_next (l)) {
+        MMBroadbandModemMtkCcci *m = MM_BROADBAND_MODEM_MTK_CCCI (l->data);
+
+        if (m->ims_bridge)
+            mm_mtk_ccci_ims_bridge_urc (m->ims_bridge, line);
+        if (parsed) {
+            g_autoptr(MMBearerList) list = NULL;
+
+            g_object_get (m, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
+            if (list)
+                mm_bearer_list_foreach (list, (MMBearerListForeachFunc) bearer_process_eif, &disp);
+        }
+    }
 }
 
 static void
